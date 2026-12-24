@@ -3,6 +3,7 @@
 
 //! UTF-8 decoding of source text, and UTF-16 encoding of the values of tokens.
 
+use crate::lexer::Span;
 use std::vec::Vec;
 
 /// The code point of the well-formed UTF-8 sequence at `at` (Unicode's Table 3-7) and its length, or None. A
@@ -54,6 +55,26 @@ pub(crate) fn decode(source: &[u8], at: usize) -> Option<(u32, usize)>
     Some((value, length))
 }
 
+/// Appends the UTF-8 encoding of the code point `c`, by the same scheme if it is a surrogate.
+pub(crate) fn push_utf8(bytes: &mut Vec<u8>, c: u32) {
+    if c < 0x80 {
+        bytes.push(c as u8);
+        return;
+    }
+    if c < 0x800 {
+        bytes.push((0xc0 | (c >> 6)) as u8);
+    } else {
+        if c < 0x10000 {
+            bytes.push((0xe0 | (c >> 12)) as u8);
+        } else {
+            bytes.push((0xf0 | ((c >> 18) & 7)) as u8);
+            bytes.push((0x80 | ((c >> 12) & 0x3f)) as u8);
+        }
+        bytes.push((0x80 | ((c >> 6) & 0x3f)) as u8);
+    }
+    bytes.push((0x80 | (c & 0x3f)) as u8);
+}
+
 /// Appends the UTF-16 encoding of the code point `c`. False, appending nothing, if `c` is above U+10FFFF.
 pub(crate) fn push_code_point(units: &mut Vec<u16>, c: u32) -> bool {
     if c <= 0xffff {
@@ -67,4 +88,25 @@ pub(crate) fn push_code_point(units: &mut Vec<u16>, c: u32) -> bool {
     units.push((0xd800 + offset / 0x400) as u16);
     units.push((0xdc00 + offset % 0x400) as u16);
     true
+}
+
+/// The UTF-8 encoding of a span of UTF-16, where a surrogate without its other half has its three-byte form.
+pub(crate) fn utf8_of(units: &[u16], span: Span) -> Vec<u8> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut at = span.start;
+    while at < span.end {
+        let Some(&unit) = units.get(at) else { return bytes };
+        let mut c = unit as u32;
+        at += 1;
+        if c >= 0xd800 && c < 0xdc00 && at < span.end {
+            if let Some(&low) = units.get(at) {
+                if low >= 0xdc00 && low < 0xe000 {
+                    c = 0x10000 + (c - 0xd800) * 0x400 + (low as u32 - 0xdc00);
+                    at += 1;
+                }
+            }
+        }
+        push_utf8(&mut bytes, c);
+    }
+    bytes
 }

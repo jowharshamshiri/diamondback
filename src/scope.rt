@@ -1,0 +1,237 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The declarations of a source as the parser meets them, and the clashes between them: the early errors on
+//! LexicallyDeclaredNames and VarDeclaredNames of each production, with Annex B.3.2 to B.3.4.
+//!
+//! What a name means now is found by its number, in one step for each open scope that binds it.
+
+use std::vec::Vec;
+
+/// What a name is bound as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// `let`, `const`, a class, an import, a name of a catch parameter's pattern, and most functions in a block.
+    Lexical,
+    /// A plain function in a block of code that is not strict, where another of its name may follow (Annex B.3.2).
+    BlockFunction,
+    Parameter,
+    /// A catch parameter that is one name, which a `var` may repeat (Annex B.3.4).
+    Catch,
+}
+
+#[derive(Clone, Copy)]
+struct Binding {
+    name: u32,
+    /// The scope that holds it.
+    scope: usize,
+    kind: Kind,
+    /// The binding of the same name around it: its index and one, or 0.
+    around: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Scope {
+    /// How many bindings there were before it.
+    bindings: usize,
+    /// The scope that its `var`s are declared in, by its index and by a number of its own.
+    function: usize,
+    number: usize,
+    /// How many `var`s had been met when it was opened.
+    opened: usize,
+    /// How many entries `replaced` had.
+    replaced: usize,
+}
+
+/// The last `var` of a name: the function it is in, and which `var` of the source it was.
+#[derive(Clone, Copy)]
+struct Var {
+    function: usize,
+    order: usize,
+}
+
+const NO_VAR: Var = Var { function: 0, order: 0 };
+
+#[derive(Drop)]
+pub(crate) struct Scopes {
+    scopes: Vec<Scope>,
+    bindings: Vec<Binding>,
+    /// For each name, its innermost binding: its index and one, or 0.
+    innermost: Vec<usize>,
+    /// For each name, its last `var` in a function that is still open.
+    vars: Vec<Var>,
+    /// What stood in `vars` before a function within put its own there.
+    replaced: Vec<(u32, Var)>,
+    /// How many functions, and how many `var`s, have been met.
+    functions: usize,
+    order: usize,
+}
+
+impl Scopes {
+    pub(crate) fn new() -> Scopes {
+        Scopes {
+            scopes: Vec::new(),
+            bindings: Vec::new(),
+            innermost: Vec::new(),
+            vars: Vec::new(),
+            replaced: Vec::new(),
+            functions: 0,
+            order: 0,
+        }
+    }
+
+    /// Opens a scope: a function's, a script's, a module's or a static block's, or else a block's.
+    pub(crate) fn open(&mut self, is_function: bool) {
+        let mut function = self.scopes.len();
+        let mut number = 0;
+        if is_function {
+            self.functions = self.functions.saturating_add(1);
+            number = self.functions;
+        } else if let Some(outer) = self.scopes.last() {
+            function = outer.function;
+            number = outer.number;
+        }
+        self.scopes.push(Scope {
+            bindings: self.bindings.len(),
+            function,
+            number,
+            opened: self.order,
+            replaced: self.replaced.len(),
+        });
+    }
+
+    /// Whether the innermost scope is one that `var`s are declared in.
+    pub(crate) fn is_function(&self) -> bool {
+        match self.scopes.last() {
+            Some(scope) => scope.function == self.scopes.len().saturating_sub(1),
+            None => false,
+        }
+    }
+
+    /// Whether no scope is open but the source's own.
+    pub(crate) fn is_outermost(&self) -> bool {
+        self.scopes.len() == 1
+    }
+
+    /// Closes the innermost scope and forgets its bindings.
+    pub(crate) fn close(&mut self) {
+        let is_function = self.is_function();
+        let Some(scope) = self.scopes.pop() else { return };
+        while self.bindings.len() > scope.bindings {
+            if let Some(binding) = self.bindings.pop() {
+                if let Some(slot) = self.innermost.get_mut(binding.name as usize) {
+                    *slot = binding.around;
+                }
+            }
+        }
+        while is_function && self.replaced.len() > scope.replaced {
+            if let Some((name, before)) = self.replaced.pop() {
+                if let Some(slot) = self.vars.get_mut(name as usize) {
+                    *slot = before;
+                }
+            }
+        }
+    }
+
+    /// Makes room for the names up to `name`.
+    fn know(&mut self, name: u32) {
+        let count = name as usize + 1;
+        if self.innermost.len() < count {
+            self.innermost.resize(count, 0);
+        }
+        if self.vars.len() < count {
+            self.vars.resize(count, NO_VAR);
+        }
+    }
+
+    fn binding(&self, place: usize) -> Option<Binding> {
+        if place == 0 {
+            return None;
+        }
+        match self.bindings.get(place - 1) {
+            Some(&binding) => Some(binding),
+            None => None,
+        }
+    }
+
+    fn innermost(&self, name: u32) -> usize {
+        match self.innermost.get(name as usize) {
+            Some(&place) => place,
+            None => 0,
+        }
+    }
+
+    fn var(&self, name: u32) -> Var {
+        match self.vars.get(name as usize) {
+            Some(&var) => var,
+            None => NO_VAR,
+        }
+    }
+
+    /// Binds `name` in the innermost scope. False if that clashes with what is declared there.
+    pub(crate) fn bind(&mut self, name: u32, kind: Kind) -> bool {
+        self.know(name);
+        let Some(&scope) = self.scopes.last() else { return true };
+        let index = self.scopes.len() - 1;
+        let around = self.innermost(name);
+        if let Some(other) = self.binding(around) {
+            let may_repeat = kind == other.kind && (kind == Kind::BlockFunction || kind == Kind::Parameter);
+            if other.scope == index && !may_repeat {
+                return false;
+            }
+        }
+        if kind == Kind::Lexical || kind == Kind::BlockFunction {
+            // A `var` of this name in this scope, or in a block within it, is declared through it.
+            let var = self.var(name);
+            if var.function == scope.number && var.order > scope.opened {
+                return false;
+            }
+        }
+        self.bindings.push(Binding { name, scope: index, kind, around });
+        if let Some(slot) = self.innermost.get_mut(name as usize) {
+            *slot = self.bindings.len();
+        }
+        true
+    }
+
+    /// Declares `name` as a `var` in the function around. False if that clashes with a binding on the way there.
+    pub(crate) fn declare_var(&mut self, name: u32) -> bool {
+        self.know(name);
+        let Some(&scope) = self.scopes.last() else { return true };
+        let mut place = self.innermost(name);
+        while let Some(binding) = self.binding(place) {
+            if binding.scope < scope.function {
+                break;
+            }
+            if binding.kind == Kind::Lexical || binding.kind == Kind::BlockFunction {
+                return false;
+            }
+            // What is around a binding was bound before it.
+            if binding.around >= place {
+                break;
+            }
+            place = binding.around;
+        }
+        let before = self.var(name);
+        if before.function != scope.number {
+            self.replaced.push((name, before));
+        }
+        self.order = self.order.saturating_add(1);
+        if let Some(slot) = self.vars.get_mut(name as usize) {
+            *slot = Var { function: scope.number, order: self.order };
+        }
+        true
+    }
+
+    /// Whether the innermost scope declares `name`, by whatever kind of declaration.
+    pub(crate) fn declares(&self, name: u32) -> bool {
+        let Some(&scope) = self.scopes.last() else { return false };
+        if self.var(name).function == scope.number {
+            return true;
+        }
+        match self.binding(self.innermost(name)) {
+            Some(binding) => binding.scope == self.scopes.len().saturating_sub(1),
+            None => false,
+        }
+    }
+}

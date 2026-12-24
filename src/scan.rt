@@ -118,9 +118,7 @@ pub(crate) fn number(lexer: &mut Lexer, source: &[u8], start: usize, newline: bo
         if byte(source, at) == b'n' {
             found.kind = Kind::BigInt;
             found.radix = radix;
-            let digits_start = lexer.digits.len();
-            lexer.digits.extend_from_slice(&digits);
-            found.value = Span { start: digits_start, end: lexer.digits.len() };
+            found.name = lexer.names.number(&digits);
             at += 1;
         } else {
             found.number = numbers::of_bits(&digits, bits);
@@ -166,9 +164,7 @@ pub(crate) fn number(lexer: &mut Lexer, source: &[u8], start: usize, newline: bo
             }
             found.kind = Kind::BigInt;
             found.radix = 10;
-            let digits_start = lexer.digits.len();
-            lexer.digits.extend_from_slice(&digits);
-            found.value = Span { start: digits_start, end: lexer.digits.len() };
+            found.name = lexer.names.number(&digits);
             at += 1;
         } else {
             let (bits, end) = fraction_and_exponent(source, at, &mut digits)?;

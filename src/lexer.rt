@@ -15,13 +15,14 @@
 //! | `text` | UTF-8 decoding and UTF-16 encoding |
 //! | `scan` | numeric, string, template and regular expression literals |
 
+use crate::names::{NO_NAME, Names};
 use crate::{characters, scan, text};
 use std::vec::Vec;
 
 /// The most bytes of source that the lexer takes, 2^30: more than §11's 16 MiB of source.
 pub(crate) const MAX_SOURCE: usize = 1 << 30;
 
-/// A range of a token's value: of `Lexer::units`, `Lexer::digits` or the source, by the token's kind.
+/// A range of a token's value: of `Lexer::units` or the source, by the token's kind.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Span {
     pub(crate) start: usize,
@@ -93,14 +94,14 @@ pub(crate) enum Punct {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// An IdentifierName, reserved words included: `value` is its name.
+    /// An IdentifierName, reserved words included: `name` is its name.
     Identifier,
-    /// `#` and an IdentifierName: `value` is the name without `#`.
+    /// `#` and an IdentifierName: `name` is the name without `#`.
     PrivateName,
     Punct(Punct),
     /// `number` holds the double's bits.
     Number,
-    /// `value` spans the digit values in `Lexer::digits`, and `radix` is their radix.
+    /// `name` has the digits, without `_`, and `radix` is their radix.
     BigInt,
     /// `value` is the string value.
     String,
@@ -133,6 +134,8 @@ pub(crate) struct Token {
     /// Whether a template part has a cooked value: false if it holds an escape that is not valid, which only a tagged
     /// template allows.
     pub(crate) cooked: bool,
+    /// The number of an identifier's or a private name's text, or of a BigInt's digits; or `NO_NAME`.
+    pub(crate) name: u32,
     pub(crate) value: Span,
     pub(crate) raw: Span,
     pub(crate) number: u64,
@@ -182,13 +185,13 @@ pub(crate) struct Lexer {
     pub(crate) module: bool,
     /// The UTF-16 values of the tokens so far.
     pub(crate) units: Vec<u16>,
-    /// The digit values of BigInt literals so far.
-    pub(crate) digits: Vec<u8>,
+    /// The names so far.
+    pub(crate) names: Names,
 }
 
 impl Lexer {
     pub(crate) fn new(module: bool) -> Lexer {
-        Lexer { at: 0, module, units: Vec::new(), digits: Vec::new() }
+        Lexer { at: 0, module, units: Vec::new(), names: Names::new() }
     }
 }
 
@@ -205,6 +208,7 @@ pub(crate) fn token(kind: Kind, start: usize, end: usize, newline_before: bool) 
         escaped: false,
         legacy: false,
         cooked: true,
+        name: NO_NAME,
         value: EMPTY,
         raw: EMPTY,
         number: 0,
@@ -338,13 +342,44 @@ fn skip_trivia(lexer: &mut Lexer, source: &[u8]) -> Result<bool, Error>
     Ok(newline)
 }
 
-/// Reads an IdentifierName from `from` into `units`: its start, then its parts. Returns where it ends and whether
-/// it held an escape, or None if no identifier starts there.
-fn identifier(source: &[u8], from: usize, units: &mut Vec<u16>) -> Result<Option<(usize, bool)>, Error>
-    requires { specs.fits source.now from }
-    ensures { (n : ℕ) (b : Bool) → result ≡ Ok (Some (n , b)) → specs.fits source.now n }
+/// Whether an identifier can go on with the ASCII byte `b`.
+fn is_ascii_part(b: u8) -> bool
+    ensures { result ≡ true → 1 ≤ b }
 {
+    match b {
+        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'$' | b'_' => true,
+        _ => false,
+    }
+}
+
+/// An IdentifierName that has been read: where it ends, whether it held an escape, and its number.
+#[derive(Clone, Copy)]
+struct Name {
+    end: usize,
+    escaped: bool,
+    number: u32,
+}
+
+/// Reads an IdentifierName from `from`: its start, then its parts. None if no identifier starts there.
+fn identifier(source: &[u8], from: usize, names: &mut Names) -> Result<Option<Name>, Error>
+    requires { specs.fits source.now from }
+    ensures { (n : _) → result ≡ Ok (Some n) → specs.fits source.now n.end }
+{
+    // Most names are ASCII without escapes, and are taken as they stand.
     let mut at = from;
+    while at < source.len() && is_ascii_part(source[at]) {
+        at += 1;
+    }
+    let after = byte(source, at);
+    if after != b'\\' && after < 0x80 {
+        let first = byte(source, from);
+        if at == from || (first >= b'0' && first <= b'9') {
+            return Ok(None);
+        }
+        return Ok(Some(Name { end: at, escaped: false, number: names.number(&source[from..at]) }));
+    }
+    let mut at = from;
+    let mut text: Vec<u8> = Vec::new();
     let mut escaped = false;
     let mut first = true;
     while at < source.len() {
@@ -369,24 +404,19 @@ fn identifier(source: &[u8], from: usize, units: &mut Vec<u16>) -> Result<Option
                 // An escape must stand for a code point that the identifier may hold there.
                 return Err(error(at, Problem::InvalidEscape));
             }
-            if first {
-                return Ok(None);
-            }
-            return Ok(Some((at, escaped)));
+            break;
         }
         if backslash {
             escaped = true;
         }
-        if !text::push_code_point(units, c) {
-            return Err(error(at, Problem::InvalidEscape));
-        }
+        text::push_utf8(&mut text, c);
         first = false;
         at = next;
     }
     if first {
         return Ok(None);
     }
-    Ok(Some((at, escaped)))
+    Ok(Some(Name { end: at, escaped, number: names.number(&text) }))
 }
 
 /// The punctuator at `at`, the longest that matches, and its length; `/` and `/=` only for the Div goal.
@@ -541,12 +571,11 @@ pub(crate) fn next(lexer: &mut Lexer, source: &[u8], goal: Goal) -> Result<Token
     } else if first == b'/' && goal == Goal::RegExp {
         scan::regexp(source, start, newline)?
     } else if first == b'#' {
-        let value_start = lexer.units.len();
-        match identifier(source, start + 1, &mut lexer.units)? {
-            Some((end, escaped)) => {
-                let mut found = token(Kind::PrivateName, start, end, newline);
-                found.escaped = escaped;
-                found.value = Span { start: value_start, end: lexer.units.len() };
+        match identifier(source, start + 1, &mut lexer.names)? {
+            Some(name) => {
+                let mut found = token(Kind::PrivateName, start, name.end, newline);
+                found.escaped = name.escaped;
+                found.name = name.number;
                 found
             }
             None => return Err(error(start, Problem::UnexpectedCharacter)),
@@ -554,12 +583,11 @@ pub(crate) fn next(lexer: &mut Lexer, source: &[u8], goal: Goal) -> Result<Token
     } else if let Some((punct, length)) = punctuator(source, start, goal) {
         token(Kind::Punct(punct), start, start + length, newline)
     } else {
-        let value_start = lexer.units.len();
-        match identifier(source, start, &mut lexer.units)? {
-            Some((end, escaped)) => {
-                let mut found = token(Kind::Identifier, start, end, newline);
-                found.escaped = escaped;
-                found.value = Span { start: value_start, end: lexer.units.len() };
+        match identifier(source, start, &mut lexer.names)? {
+            Some(name) => {
+                let mut found = token(Kind::Identifier, start, name.end, newline);
+                found.escaped = name.escaped;
+                found.name = name.number;
                 found
             }
             None => return Err(error(start, Problem::UnexpectedCharacter)),

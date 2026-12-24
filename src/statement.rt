@@ -6,9 +6,11 @@
 
 use crate::ast::{self, Tag};
 use crate::expression::{self, assignment, expression, to_assignment_target, to_pattern};
-use crate::parser::{Context, Label, Message, NONE, Parser, SyntaxError, advance, check_identifier, deeper, eat, expect, fail, identifier_node, is_punct, is_word, peek, progressed, same_name, semicolon, span_is, token_is_word};
+use crate::parser::{Context, Label, Message, NONE, Parser, SyntaxError, advance, check_identifier, deeper, eat, expect, fail, identifier_node, is_punct, is_word, peek, progressed, semicolon, span_is, token_is_word};
+use crate::scope;
 use crate::function;
 use crate::lexer::{Kind, Punct, Token};
+use crate::names::word;
 use std::vec::Vec;
 
 /// A Script: its directive prologue, then statements and declarations up to the end.
@@ -74,16 +76,16 @@ pub(crate) fn directive_prologue(
 
 /// Whether the current token begins a lexical declaration: `const`, or `let` before a name, `[` or `{`.
 fn begins_lexical(p: &mut Parser, source: &[u8]) -> Result<bool, SyntaxError> {
-    if is_word(p, b"const") {
+    if is_word(p, word::CONST) {
         return Ok(true);
     }
-    if !is_word(p, b"let") {
+    if !is_word(p, word::LET) {
         return Ok(false);
     }
     let next = peek(p, source)?;
     // `let in o` and `let instanceof C` are expressions, with `let` a name.
-    let names_binding = next.kind == Kind::Identifier && !token_is_word(p, &next, b"in")
-        && !token_is_word(p, &next, b"instanceof");
+    let names_binding = next.kind == Kind::Identifier && !token_is_word(&next, word::IN)
+        && !token_is_word(&next, word::INSTANCEOF);
     Ok(is_punct(&next, Punct::LeftBracket) || is_punct(&next, Punct::LeftBrace) || names_binding)
 }
 
@@ -91,21 +93,21 @@ fn begins_lexical(p: &mut Parser, source: &[u8]) -> Result<bool, SyntaxError> {
 pub(crate) fn statement_list_item(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
     let start = p.token.start;
-    if is_word(p, b"function") {
+    if is_word(p, word::FUNCTION) {
         return function::function_declaration(p, source, ctx, d, false, start);
     }
-    if is_word(p, b"class") {
+    if is_word(p, word::CLASS) {
         return function::class(p, source, ctx, d, true);
     }
-    if is_word(p, b"async") {
+    if is_word(p, word::ASYNC) {
         let next = peek(p, source)?;
-        if token_is_word(p, &next, b"function") && !next.newline_before {
+        if token_is_word(&next, word::FUNCTION) && !next.newline_before {
             advance(p, source)?;
             return function::function_declaration(p, source, ctx, d, true, start);
         }
     }
     if begins_lexical(p, source)? {
-        let kind = if is_word(p, b"const") { ast::DECLARE_CONST } else { ast::DECLARE_LET };
+        let kind = if is_word(p, word::CONST) { ast::DECLARE_CONST } else { ast::DECLARE_LET };
         if p.token.escaped {
             return fail(start, Message::EscapedKeyword);
         }
@@ -131,17 +133,17 @@ pub(crate) fn binding_target(p: &mut Parser, source: &[u8], ctx: Context, depth:
     if token.kind != Kind::Identifier {
         return fail(token.start, Message::Unexpected);
     }
-    check_identifier(p, &token, ctx, true)?;
+    check_identifier(&token, ctx, true)?;
     advance(p, source)?;
     Ok(identifier_node(p, &token))
 }
 
 /// Whether the binding target `index` binds `word` anywhere in it: a lexical declaration may not bind `let`.
-pub(crate) fn binds_name(p: &Parser, index: usize, word: &[u8], depth: u32) -> Result<bool, SyntaxError> {
+pub(crate) fn binds_name(p: &Parser, index: usize, word: u32, depth: u32) -> Result<bool, SyntaxError> {
     let d = deeper(depth, 0)?;
     let Some(node) = p.ast.get(index) else { return Ok(false) };
     match node.tag {
-        Tag::Identifier => Ok(span_is(&p.lexer.units, crate::lexer::Span { start: node.a, end: node.b }, word)),
+        Tag::Identifier => Ok(node.a == word as usize),
         Tag::AssignmentPattern | Tag::RestElement => binds_name(p, node.a, word, d),
         Tag::ArrayPattern | Tag::ObjectPattern => {
             let Some(count) = p.ast.count(node.a) else { return Ok(false) };
@@ -188,7 +190,7 @@ pub(crate) fn variable_declaration(
         let before = p.token.start;
         let declarator_start = p.token.start;
         let target = binding_target(p, source, ctx, d)?;
-        if kind != ast::DECLARE_VAR && binds_name(p, target, b"let", d)? {
+        if kind != ast::DECLARE_VAR && binds_name(p, target, word::LET, d)? {
             return fail(declarator_start, Message::ReservedWord);
         }
         let mut initializer = ast::NOTHING;
@@ -202,6 +204,11 @@ pub(crate) fn variable_declaration(
             if kind == ast::DECLARE_CONST || is_pattern {
                 return fail(p.token.start, Message::Initializer);
             }
+        }
+        if kind == ast::DECLARE_VAR {
+            function::declare_target(p, target, d)?;
+        } else {
+            function::bind_target(p, target, scope::Kind::Lexical, d)?;
         }
         items.push(p.ast.add(ast::node(Tag::Declarator, declarator_start, p.previous_end, target, initializer, 0, 0,
             0)));
@@ -218,13 +225,13 @@ pub(crate) fn variable_declaration(
 /// labelled statement.
 fn substatement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
-    if is_word(p, b"class") || is_word(p, b"function") {
+    if is_word(p, word::CLASS) || is_word(p, word::FUNCTION) {
         return fail(p.token.start, Message::Declaration);
     }
-    if is_word(p, b"const") {
+    if is_word(p, word::CONST) {
         return fail(p.token.start, Message::Declaration);
     }
-    if is_word(p, b"let") {
+    if is_word(p, word::LET) {
         let next = peek(p, source)?;
         if is_punct(&next, Punct::LeftBracket) {
             return fail(p.token.start, Message::Declaration);
@@ -233,9 +240,9 @@ fn substatement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Resu
             return fail(p.token.start, Message::Declaration);
         }
     }
-    if is_word(p, b"async") {
+    if is_word(p, word::ASYNC) {
         let next = peek(p, source)?;
-        if token_is_word(p, &next, b"function") && !next.newline_before {
+        if token_is_word(&next, word::FUNCTION) && !next.newline_before {
             return fail(p.token.start, Message::Declaration);
         }
     }
@@ -278,22 +285,22 @@ pub(crate) fn statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32)
         Kind::Identifier => {}
         _ => return expression_statement(p, source, ctx, d),
     }
-    if token.escaped && crate::parser::is_reserved(&p.lexer.units, token.value) {
+    if token.escaped && crate::parser::is_reserved(token.name) {
         return fail(start, Message::EscapedKeyword);
     }
-    if is_word(p, b"var") {
+    if is_word(p, word::VAR) {
         advance(p, source)?;
         let declaration = variable_declaration(p, source, ctx, d, ast::DECLARE_VAR, start, false)?;
         semicolon(p, source)?;
         return Ok(declaration);
     }
-    if is_word(p, b"if") {
+    if is_word(p, word::IF) {
         return if_statement(p, source, ctx, d);
     }
-    if is_word(p, b"for") {
+    if is_word(p, word::FOR) {
         return for_statement(p, source, ctx, d);
     }
-    if is_word(p, b"while") {
+    if is_word(p, word::WHILE) {
         advance(p, source)?;
         expect(p, source, Punct::LeftParen)?;
         let test = expression(p, source, with_in(ctx), d)?;
@@ -301,10 +308,10 @@ pub(crate) fn statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32)
         let body = body_statement(p, source, iterating(ctx), d)?;
         return Ok(p.ast.add(ast::node(Tag::While, start, p.previous_end, test, body, 0, 0, 0)));
     }
-    if is_word(p, b"do") {
+    if is_word(p, word::DO) {
         advance(p, source)?;
         let body = body_statement(p, source, iterating(ctx), d)?;
-        if !is_word(p, b"while") {
+        if !is_word(p, word::WHILE) {
             return fail(p.token.start, Message::Unexpected);
         }
         advance(p, source)?;
@@ -315,10 +322,10 @@ pub(crate) fn statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32)
         eat(p, source, Punct::Semicolon)?;
         return Ok(p.ast.add(ast::node(Tag::DoWhile, start, p.previous_end, test, body, 0, 0, 0)));
     }
-    if is_word(p, b"continue") || is_word(p, b"break") {
+    if is_word(p, word::CONTINUE) || is_word(p, word::BREAK) {
         return jump(p, source, ctx);
     }
-    if is_word(p, b"return") {
+    if is_word(p, word::RETURN) {
         if !ctx.return_allowed {
             return fail(start, Message::Return);
         }
@@ -332,7 +339,7 @@ pub(crate) fn statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32)
         semicolon(p, source)?;
         return Ok(p.ast.add(ast::node(Tag::Return, start, p.previous_end, argument, 0, 0, 0, 0)));
     }
-    if is_word(p, b"with") {
+    if is_word(p, word::WITH) {
         if ctx.strict {
             return fail(start, Message::StrictWith);
         }
@@ -343,10 +350,10 @@ pub(crate) fn statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32)
         let body = body_statement(p, source, ctx, d)?;
         return Ok(p.ast.add(ast::node(Tag::With, start, p.previous_end, object, body, 0, 0, 0)));
     }
-    if is_word(p, b"switch") {
+    if is_word(p, word::SWITCH) {
         return switch_statement(p, source, ctx, d);
     }
-    if is_word(p, b"throw") {
+    if is_word(p, word::THROW) {
         advance(p, source)?;
         if p.token.newline_before {
             return fail(p.token.start, Message::LineTerminator);
@@ -355,22 +362,22 @@ pub(crate) fn statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32)
         semicolon(p, source)?;
         return Ok(p.ast.add(ast::node(Tag::Throw, start, p.previous_end, argument, 0, 0, 0, 0)));
     }
-    if is_word(p, b"try") {
+    if is_word(p, word::TRY) {
         return try_statement(p, source, ctx, d);
     }
-    if is_word(p, b"debugger") {
+    if is_word(p, word::DEBUGGER) {
         advance(p, source)?;
         semicolon(p, source)?;
         return Ok(p.ast.add(ast::leaf(Tag::Debugger, start, p.previous_end)));
     }
-    if is_word(p, b"import") {
+    if is_word(p, word::IMPORT) {
         let next = peek(p, source)?;
         if !is_punct(&next, Punct::LeftParen) && !is_punct(&next, Punct::Dot) {
             // An import declaration stands only at a module's top level.
             return fail(start, Message::Module);
         }
     }
-    if is_word(p, b"export") {
+    if is_word(p, word::EXPORT) {
         return fail(start, Message::Module);
     }
     // A labelled statement: an identifier and `:`.
@@ -398,7 +405,7 @@ fn iterating(ctx: Context) -> Context {
 fn expression_statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
     let start = p.token.start;
-    if is_word(p, b"let") {
+    if is_word(p, word::LET) {
         let next = peek(p, source)?;
         if is_punct(&next, Punct::LeftBracket) {
             return fail(start, Message::Declaration);
@@ -409,8 +416,17 @@ fn expression_statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32)
     Ok(p.ast.add(ast::node(Tag::ExpressionStatement, start, p.previous_end, value, 0, 0, 0, 0)))
 }
 
-/// Block: `{`, statements and declarations, `}`.
+/// Block: `{`, statements and declarations, `}`, in a scope of its own.
 pub(crate) fn block(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
+    p.scopes.open(false);
+    let block = block_in_scope(p, source, ctx, d)?;
+    p.scopes.close();
+    Ok(block)
+}
+
+/// Block, in the scope that is open.
+fn block_in_scope(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
     let start = p.token.start;
     expect(p, source, Punct::LeftBrace)?;
@@ -432,13 +448,15 @@ pub(crate) fn block(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> 
 /// were wrapped in a block: it is read as one, a Block node holding the declaration.
 fn clause_body(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
-    if is_word(p, b"function") && !ctx.strict {
+    if is_word(p, word::FUNCTION) && !ctx.strict {
         let start = p.token.start;
         let next = peek(p, source)?;
         if is_punct(&next, Punct::Star) {
             return fail(start, Message::Declaration);
         }
+        p.scopes.open(false);
         let declaration = function::function_declaration(p, source, ctx, d, false, start)?;
+        p.scopes.close();
         let list = p.ast.add_list(&[declaration]);
         return Ok(p.ast.add(ast::node(Tag::Block, start, p.previous_end, list, 0, 0, 0, 0)));
     }
@@ -454,7 +472,7 @@ fn if_statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Resu
     expect(p, source, Punct::RightParen)?;
     let consequent = clause_body(p, source, ctx, d)?;
     let mut alternate = ast::NOTHING;
-    if is_word(p, b"else") {
+    if is_word(p, word::ELSE) {
         advance(p, source)?;
         alternate = clause_body(p, source, ctx, d)?;
     }
@@ -464,10 +482,19 @@ fn if_statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Resu
 /// `for` in its forms: `for (init; test; update)`, `for (x in o)`, `for (x of i)` and `for await (x of i)`.
 fn for_statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
+    p.scopes.open(false);
+    let statement = for_in_scope(p, source, ctx, d)?;
+    p.scopes.close();
+    Ok(statement)
+}
+
+/// The statement, in the scope that holds what its head declares.
+fn for_in_scope(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
+    let d = deeper(depth, p.token.start)?;
     let start = p.token.start;
     advance(p, source)?;
     let mut is_await = false;
-    if is_word(p, b"await") {
+    if is_word(p, word::AWAIT) {
         if !ctx.await_expression || ctx.in_parameters {
             return fail(p.token.start, Message::YieldOrAwait);
         }
@@ -484,31 +511,31 @@ fn for_statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Res
         if is_await {
             return fail(p.token.start, Message::Unexpected);
         }
-    } else if is_word(p, b"var") {
+    } else if is_word(p, word::VAR) {
         advance(p, source)?;
         init = variable_declaration(p, source, head_ctx, d, ast::DECLARE_VAR, init_start, true)?;
         declared = ast::DECLARE_VAR as usize;
     } else if begins_lexical(p, source)? {
-        let kind = if is_word(p, b"const") { ast::DECLARE_CONST } else { ast::DECLARE_LET };
+        let kind = if is_word(p, word::CONST) { ast::DECLARE_CONST } else { ast::DECLARE_LET };
         advance(p, source)?;
         init = variable_declaration(p, source, head_ctx, d, kind, init_start, true)?;
         declared = kind as usize;
     } else {
-        let starts_with_let = is_word(p, b"let");
-        let async_of = if is_word(p, b"async") && !is_await {
+        let starts_with_let = is_word(p, word::LET);
+        let async_of = if is_word(p, word::ASYNC) && !is_await {
             let next = peek(p, source)?;
-            token_is_word(p, &next, b"of")
+            token_is_word(&next, word::OF)
         } else {
             false
         };
         let (head, cover) = expression::for_head(p, source, head_ctx, d)?;
         init = head;
-        let is_of = is_word(p, b"of");
-        if !is_word(p, b"in") && !is_of && cover != NONE {
+        let is_of = is_word(p, word::OF);
+        if !is_word(p, word::IN) && !is_of && cover != NONE {
             // Only a for-in or for-of head makes an object literal with an initializer a pattern.
             return fail(cover, Message::Initializer);
         }
-        if is_word(p, b"in") || is_of {
+        if is_word(p, word::IN) || is_of {
             if is_of && (starts_with_let || async_of) {
                 // `for (let of …)` and `for (async of …)` are not for-of statements (§14.7.5).
                 return fail(init_start, Message::Unexpected);
@@ -520,8 +547,8 @@ fn for_statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Res
             to_assignment_target(p, init, ctx)?;
         }
     }
-    if is_word(p, b"in") || is_word(p, b"of") {
-        let is_of = is_word(p, b"of");
+    if is_word(p, word::IN) || is_word(p, word::OF) {
+        let is_of = is_word(p, word::OF);
         if is_await && !is_of {
             return fail(p.token.start, Message::Unexpected);
         }
@@ -605,7 +632,7 @@ fn check_declarations_initialized(p: &Parser, declaration: usize, kind: u32) -> 
 /// `continue` or `break`, with an optional label on the same line, and the target that it needs.
 fn jump(p: &mut Parser, source: &[u8], ctx: Context) -> Result<usize, SyntaxError> {
     let start = p.token.start;
-    let is_continue = is_word(p, b"continue");
+    let is_continue = is_word(p, word::CONTINUE);
     advance(p, source)?;
     let mut label = ast::NOTHING;
     if p.token.kind == Kind::Identifier && !p.token.newline_before {
@@ -615,7 +642,7 @@ fn jump(p: &mut Parser, source: &[u8], ctx: Context) -> Result<usize, SyntaxErro
         while i > 0 {
             i -= 1;
             let open = p.labels[i];
-            if same_name(&p.lexer.units, open.name, token.value) {
+            if open.name == token.name {
                 if is_continue && !open.iteration {
                     return fail(token.start, Message::Jump);
                 }
@@ -638,11 +665,6 @@ fn jump(p: &mut Parser, source: &[u8], ctx: Context) -> Result<usize, SyntaxErro
     Ok(p.ast.add(ast::node(tag, start, p.previous_end, label, 0, 0, 0, 0)))
 }
 
-/// Whether the statement at the current token is an iteration statement, through further labels.
-fn labels_iteration(p: &Parser) -> bool {
-    is_word(p, b"for") || is_word(p, b"while") || is_word(p, b"do")
-}
-
 /// A labelled statement: `label:` and a statement, or in non-strict code a function declaration.
 fn labelled(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
@@ -652,10 +674,10 @@ fn labelled(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<u
     // ContainsArguments looks at IdentifierReferences only).
     let mut label_ctx = ctx;
     label_ctx.no_arguments = false;
-    check_identifier(p, &token, label_ctx, false)?;
+    check_identifier(&token, label_ctx, false)?;
     let mut i = 0;
     while i < p.labels.len() {
-        if same_name(&p.lexer.units, p.labels[i].name, token.value) {
+        if p.labels[i].name == token.name {
             return fail(token.start, Message::DuplicateLabel);
         }
         i += 1;
@@ -663,16 +685,22 @@ fn labelled(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<u
     advance(p, source)?;
     expect(p, source, Punct::Colon)?;
     let label = identifier_node(p, &token);
-    // A label on a label carries the iteration of the statement that both name.
-    let mut iteration = labels_iteration(p);
-    if !iteration && p.token.kind == Kind::Identifier {
-        let next = peek(p, source)?;
-        if is_punct(&next, Punct::Colon) {
-            iteration = labels_nested_iteration(p, source)?;
+    let body_start = p.token.start;
+    p.labels.push(Label { name: token.name, start, body: body_start, iteration: false });
+    if is_word(p, word::FOR) || is_word(p, word::WHILE) || is_word(p, word::DO) {
+        // The statement is the iteration that this label names, and each label that stands right before it.
+        let mut at = body_start;
+        let mut i = p.labels.len();
+        while i > 0 {
+            i -= 1;
+            if p.labels[i].body != at {
+                break;
+            }
+            p.labels[i].iteration = true;
+            at = p.labels[i].start;
         }
     }
-    p.labels.push(Label { name: token.value, iteration });
-    let body = if is_word(p, b"function") {
+    let body = if is_word(p, word::FUNCTION) {
         if ctx.strict {
             p.labels.pop();
             return fail(p.token.start, Message::Declaration);
@@ -692,37 +720,6 @@ fn labelled(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<u
     Ok(p.ast.add(ast::node(Tag::Labeled, start, p.previous_end, label, body, 0, 0, 0)))
 }
 
-/// Whether a run of labels starting at the current token ends at an iteration statement, looking ahead over
-/// `label:` pairs without moving.
-fn labels_nested_iteration(p: &mut Parser, source: &[u8]) -> Result<bool, SyntaxError> {
-    let saved_at = p.lexer.at;
-    let saved_token = p.token;
-    let saved_previous = p.previous_end;
-    let units = p.lexer.units.len();
-    let digits = p.lexer.digits.len();
-    let mut answer = false;
-    let mut steps: u32 = 0;
-    while steps < 1000 && p.token.kind == Kind::Identifier {
-        let next = peek(p, source)?;
-        if !is_punct(&next, Punct::Colon) {
-            break;
-        }
-        advance(p, source)?;
-        advance(p, source)?;
-        if is_word(p, b"for") || is_word(p, b"while") || is_word(p, b"do") {
-            answer = true;
-            break;
-        }
-        steps += 1;
-    }
-    p.lexer.at = saved_at;
-    p.token = saved_token;
-    p.previous_end = saved_previous;
-    p.lexer.units.truncate(units);
-    p.lexer.digits.truncate(digits);
-    Ok(answer)
-}
-
 fn switch_statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
     let start = p.token.start;
@@ -734,15 +731,16 @@ fn switch_statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> 
     let mut body_ctx = ctx;
     body_ctx.in_switch = true;
     let mut cases: Vec<usize> = Vec::new();
+    p.scopes.open(false);
     let mut has_default = false;
     while !is_punct(&p.token, Punct::RightBrace) {
         let before = p.token.start;
         let case_start = p.token.start;
         let mut test = ast::NOTHING;
-        if is_word(p, b"case") {
+        if is_word(p, word::CASE) {
             advance(p, source)?;
             test = expression(p, source, with_in(ctx), d)?;
-        } else if is_word(p, b"default") {
+        } else if is_word(p, word::DEFAULT) {
             if has_default {
                 return fail(case_start, Message::Unexpected);
             }
@@ -753,7 +751,7 @@ fn switch_statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> 
         }
         expect(p, source, Punct::Colon)?;
         let mut statements: Vec<usize> = Vec::new();
-        while !is_punct(&p.token, Punct::RightBrace) && !is_word(p, b"case") && !is_word(p, b"default") {
+        while !is_punct(&p.token, Punct::RightBrace) && !is_word(p, word::CASE) && !is_word(p, word::DEFAULT) {
             let before = p.token.start;
             if p.token.kind == Kind::End {
                 return fail(p.token.start, Message::Unexpected);
@@ -765,6 +763,7 @@ fn switch_statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> 
         cases.push(p.ast.add(ast::node(Tag::Case, case_start, p.previous_end, test, list, 0, 0, 0)));
         progressed(p, source, before)?;
     }
+    p.scopes.close();
     advance(p, source)?;
     let list = p.ast.add_list(&cases);
     Ok(p.ast.add(ast::node(Tag::Switch, start, p.previous_end, discriminant, list, 0, 0, 0)))
@@ -778,15 +777,20 @@ fn try_statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Res
     let mut parameter = ast::NOTHING;
     let mut handler = ast::NOTHING;
     let mut finalizer = ast::NOTHING;
-    if is_word(p, b"catch") {
+    if is_word(p, word::CATCH) {
         advance(p, source)?;
+        // The parameter and the block are one scope: the block may not declare the parameter's names again.
+        p.scopes.open(false);
         if eat(p, source, Punct::LeftParen)? {
             parameter = binding_target(p, source, ctx, d)?;
+            let kind = if tag_of(p, parameter) == Tag::Identifier { scope::Kind::Catch } else { scope::Kind::Lexical };
+            function::bind_target(p, parameter, kind, d)?;
             expect(p, source, Punct::RightParen)?;
         }
-        handler = block(p, source, ctx, d)?;
+        handler = block_in_scope(p, source, ctx, d)?;
+        p.scopes.close();
     }
-    if is_word(p, b"finally") {
+    if is_word(p, word::FINALLY) {
         advance(p, source)?;
         finalizer = block(p, source, ctx, d)?;
     }

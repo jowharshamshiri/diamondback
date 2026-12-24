@@ -20,7 +20,9 @@
 //! | `module` | imports and exports |
 
 use crate::ast::{self, Ast, Node, Tag};
-use crate::{function, module, statement};
+use crate::names::{NO_NAME, Names, word};
+use crate::scope::{self, Scopes};
+use crate::{function, module, statement, text};
 use crate::lexer::{Goal, Kind, Lexer, Punct, Span, Token};
 use std::vec::Vec;
 
@@ -91,6 +93,10 @@ pub(crate) enum Message {
     TemplateEscape,
     /// A rest element that is not last, or has an initializer.
     Rest,
+    /// A name declared where another declaration of it stands that does not allow it.
+    Redeclaration,
+    /// A module's export of a name that it does not declare.
+    UndeclaredExport,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,20 +147,65 @@ pub(crate) struct Goals {
     pub(crate) no_arguments: bool,
 }
 
-/// A label that is open around the statement being read: its name, and whether it labels an iteration.
+/// A label that is open around the statement being read.
 #[derive(Clone, Copy)]
 pub(crate) struct Label {
-    pub(crate) name: Span,
+    pub(crate) name: u32,
+    /// Where the label stands, and where the statement after its colon begins.
+    pub(crate) start: usize,
+    pub(crate) body: usize,
+    /// Whether it labels an iteration statement, through further labels or not.
     pub(crate) iteration: bool,
+}
+
+/// A private name that an open class body declares.
+#[derive(Clone, Copy)]
+pub(crate) struct PrivateName {
+    pub(crate) name: u32,
+    pub(crate) class_depth: usize,
+    pub(crate) kind: u32,
+    /// The declaration of the same name before it, of this class or one around it: its index and one, or 0.
+    pub(crate) before: usize,
 }
 
 /// The private names that a class body declares, and those that it uses before it knows them all.
 #[derive(Clone, Copy)]
 pub(crate) struct PrivateUse {
-    pub(crate) name: Span,
+    pub(crate) name: u32,
     pub(crate) at: usize,
     /// The depth of class bodies around the use: it must be declared in one of them.
     pub(crate) class_depth: usize,
+}
+
+/// Names with a mark.
+#[derive(Drop)]
+pub(crate) struct Marks {
+    marked: Vec<bool>,
+}
+
+impl Marks {
+    pub(crate) fn new() -> Marks {
+        Marks { marked: Vec::new() }
+    }
+
+    pub(crate) fn has(&self, name: u32) -> bool {
+        self.marked.get(name as usize) == Some(&true)
+    }
+
+    /// Marks `name`, and says whether it had no mark before.
+    pub(crate) fn put(&mut self, name: u32) -> bool {
+        if self.has(name) {
+            return false;
+        }
+        let count = name as usize + 1;
+        if self.marked.len() < count {
+            self.marked.resize(count, false);
+        }
+        if let Some(slot) = self.marked.get_mut(name as usize) {
+            *slot = true;
+        }
+        true
+    }
 }
 
 #[derive(Drop)]
@@ -165,12 +216,21 @@ pub(crate) struct Parser {
     /// The end of the token before `token`.
     pub(crate) previous_end: usize,
     pub(crate) labels: Vec<Label>,
-    /// The private names declared by each open class body, innermost last, as (name, class depth, kind).
-    pub(crate) private_names: Vec<(Span, usize, u32)>,
+    /// The private names declared by each open class body, innermost last, and for each name its last declaration: its
+    /// index and one, or 0.
+    pub(crate) private_names: Vec<PrivateName>,
+    pub(crate) last_private: Vec<usize>,
     pub(crate) private_uses: Vec<PrivateUse>,
-    /// The private names of the classes around a direct eval (PerformEval's privateIdentifiers, §19.2.1.1 step
-    /// 9), without their `#`: a use outside every class of the source is valid if it names one of them.
-    pub(crate) outer_private: Vec<Vec<u16>>,
+    /// Marks on names, for the private names of the classes around a direct eval (section 19.2.1.1, step 9), and for the
+    /// names that a module exports.
+    pub(crate) outer_private: Marks,
+    pub(crate) exported: Marks,
+    /// The names of one list, such as a function's parameters, marked with its number.
+    pub(crate) listed: Vec<usize>,
+    pub(crate) lists: usize,
+    pub(crate) scopes: Scopes,
+    /// The names that `export { x }` takes from the module, and where each stands.
+    pub(crate) local_exports: Vec<(u32, usize)>,
     pub(crate) class_depth: usize,
     /// Where the first `yield` or `await` expression of the expression being read is, for arrow parameters, or
     /// `usize::MAX`.
@@ -197,6 +257,7 @@ impl Parser {
                 escaped: false,
                 legacy: false,
                 cooked: true,
+                name: NO_NAME,
                 value: crate::lexer::EMPTY,
                 raw: crate::lexer::EMPTY,
                 number: 0,
@@ -205,8 +266,14 @@ impl Parser {
             previous_end: 0,
             labels: Vec::new(),
             private_names: Vec::new(),
+            last_private: Vec::new(),
             private_uses: Vec::new(),
-            outer_private: Vec::new(),
+            outer_private: Marks::new(),
+            exported: Marks::new(),
+            listed: Vec::new(),
+            lists: 0,
+            scopes: Scopes::new(),
+            local_exports: Vec::new(),
             class_depth: 0,
             first_yield_or_await: NONE,
             first_cover_initializer: NONE,
@@ -316,38 +383,63 @@ pub(crate) fn span_is(units: &[u16], span: Span, word: &[u8]) -> bool {
     at == span.end && i == word.len()
 }
 
-/// Whether the names of two spans are equal.
-pub(crate) fn same_name(units: &[u16], left: Span, right: Span) -> bool {
-    let mut l = left.start;
-    let mut r = right.start;
-    while l < left.end && r < right.end {
-        match (units.get(l), units.get(r)) {
-            (Some(&a), Some(&b)) => {
-                if a != b {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-        l += 1;
-        r += 1;
-    }
-    l >= left.end && r >= right.end
-}
-
 /// Whether `p.token` is the identifier `word`, written without escapes.
-pub(crate) fn is_word(p: &Parser, word: &[u8]) -> bool {
-    p.token.kind == Kind::Identifier && !p.token.escaped && span_is(&p.lexer.units, p.token.value, word)
+pub(crate) fn is_word(p: &Parser, word: u32) -> bool {
+    token_is_word(&p.token, word)
 }
 
 /// Whether `token` is the identifier `word`, written without escapes.
-pub(crate) fn token_is_word(p: &Parser, token: &Token, word: &[u8]) -> bool {
-    token.kind == Kind::Identifier && !token.escaped && span_is(&p.lexer.units, token.value, word)
+pub(crate) fn token_is_word(token: &Token, word: u32) -> bool {
+    token.kind == Kind::Identifier && !token.escaped && token.name == word
 }
 
-/// Whether `p.token` is the identifier `word`, escaped or not (its value).
-pub(crate) fn names(p: &Parser, word: &[u8]) -> bool {
-    p.token.kind == Kind::Identifier && span_is(&p.lexer.units, p.token.value, word)
+/// Whether the property name `token`, an identifier or a string, is `word`.
+pub(crate) fn key_is(p: &Parser, token: &Token, word: u32) -> bool {
+    match token.kind {
+        Kind::Identifier => token.name == word,
+        Kind::String => span_is(&p.lexer.units, token.value, p.lexer.names.bytes(word)),
+        _ => false,
+    }
+}
+
+/// The number of the name that `token`, an identifier or a string, gives.
+pub(crate) fn name_of_token(p: &mut Parser, token: &Token) -> u32 {
+    if token.kind != Kind::String {
+        return token.name;
+    }
+    let bytes = text::utf8_of(&p.lexer.units, token.value);
+    p.lexer.names.number(&bytes)
+}
+
+/// Begins a list of names, of which `is_listed` then says whether one repeats another.
+pub(crate) fn begin_list(p: &mut Parser) {
+    p.lists = p.lists.saturating_add(1);
+}
+
+/// Puts `name` in the list begun last, and says whether it was there.
+pub(crate) fn is_listed(p: &mut Parser, name: u32) -> bool {
+    let count = name as usize + 1;
+    if p.listed.len() < count {
+        p.listed.resize(count, 0);
+    }
+    match p.listed.get_mut(name as usize) {
+        Some(slot) => {
+            let was = *slot == p.lists;
+            *slot = p.lists;
+            was
+        }
+        None => false,
+    }
+}
+
+/// Binds `name`, which stands at `at`, in the innermost scope.
+pub(crate) fn bind(p: &mut Parser, name: u32, kind: scope::Kind, at: usize) -> Result<(), SyntaxError> {
+    if p.scopes.bind(name, kind) { Ok(()) } else { fail(at, Message::Redeclaration) }
+}
+
+/// Declares `name`, which stands at `at`, as a `var`.
+pub(crate) fn declare_var(p: &mut Parser, name: u32, at: usize) -> Result<(), SyntaxError> {
+    if p.scopes.declare_var(name) { Ok(()) } else { fail(at, Message::Redeclaration) }
 }
 
 /// Requires `p.token` to be `punct`, and reads past it.
@@ -379,104 +471,42 @@ pub(crate) fn semicolon(p: &mut Parser, source: &[u8]) -> Result<(), SyntaxError
     fail(p.token.start, Message::Unexpected)
 }
 
-/// The words that are reserved everywhere (§12.7.2 ReservedWord, less `await` and `yield`, which the context
-/// decides).
-const RESERVED: [&[u8]; 36] = [
-    b"break", b"case", b"catch", b"class", b"const", b"continue", b"debugger", b"default", b"delete", b"do",
-    b"else", b"enum", b"export", b"extends", b"false", b"finally", b"for", b"function", b"if", b"import", b"in",
-    b"instanceof", b"new", b"null", b"return", b"super", b"switch", b"this", b"throw", b"true", b"try",
-    b"typeof", b"var", b"void", b"while", b"with",
-];
-
-/// The words that strict code also reserves (§13.1.1).
-const STRICT_RESERVED: [&[u8]; 9] = [
-    b"implements", b"interface", b"let", b"package", b"private", b"protected", b"public", b"static", b"yield",
-];
-
-/// Whether the name of `span` is a ReservedWord other than `await` and `yield`.
-pub(crate) fn is_reserved(units: &[u16], span: Span) -> bool {
-    let mut i = 0;
-    while i < RESERVED.len() {
-        if span_is(units, span, RESERVED[i]) {
-            return true;
-        }
-        i += 1;
-    }
-    false
+/// Whether `name` is a ReservedWord other than `await` and `yield`.
+pub(crate) fn is_reserved(name: u32) -> bool {
+    name < word::RESERVED
 }
 
-pub(crate) fn is_strict_reserved(units: &[u16], span: Span) -> bool {
-    let mut i = 0;
-    while i < STRICT_RESERVED.len() {
-        if span_is(units, span, STRICT_RESERVED[i]) {
-            return true;
-        }
-        i += 1;
-    }
-    false
+/// Whether `name` is a word that only strict code reserves (section 13.1.1).
+pub(crate) fn is_strict_reserved(name: u32) -> bool {
+    name >= word::RESERVED && name < word::STRICT_RESERVED
 }
 
 /// Checks that an identifier token may be an IdentifierReference, a BindingIdentifier or a LabelIdentifier in
 /// `ctx` (§13.1.1). `binding` adds that strict code may not bind `eval` or `arguments`.
-pub(crate) fn check_identifier(p: &Parser, token: &Token, ctx: Context, binding: bool) -> Result<(), SyntaxError> {
-    let units = &p.lexer.units;
-    let name = token.value;
-    if is_reserved(units, name) {
+pub(crate) fn check_identifier(token: &Token, ctx: Context, binding: bool) -> Result<(), SyntaxError> {
+    let name = token.name;
+    if is_reserved(name) {
         if token.escaped {
             return fail(token.start, Message::EscapedKeyword);
         }
         return fail(token.start, Message::ReservedWord);
     }
-    if ctx.strict && is_strict_reserved(units, name) {
+    if ctx.strict && is_strict_reserved(name) {
         return fail(token.start, Message::ReservedWord);
     }
-    if span_is(units, name, b"yield") && (ctx.yield_expression || ctx.strict) {
+    if name == word::YIELD && (ctx.yield_expression || ctx.strict) {
         return fail(token.start, Message::YieldOrAwait);
     }
-    if span_is(units, name, b"await") && (ctx.await_expression || ctx.module || ctx.static_block) {
+    if name == word::AWAIT && (ctx.await_expression || ctx.module || ctx.static_block) {
         return fail(token.start, Message::YieldOrAwait);
     }
-    if span_is(units, name, b"arguments") && ctx.no_arguments && !binding {
+    if name == word::ARGUMENTS && ctx.no_arguments && !binding {
         return fail(token.start, Message::Arguments);
     }
-    if binding && ctx.strict && (span_is(units, name, b"eval") || span_is(units, name, b"arguments")) {
+    if binding && ctx.strict && (name == word::EVAL || name == word::ARGUMENTS) {
         return fail(token.start, Message::StrictEvalOrArguments);
     }
     Ok(())
-}
-
-/// Whether `name`, a span of the lexer's units, is a private name of a class around the direct eval being parsed.
-pub(crate) fn outer_declares(p: &Parser, name: Span) -> bool {
-    let mut i = 0;
-    while i < p.outer_private.len() {
-        if let Some(outer) = p.outer_private.get(i) {
-            if span_is_units(&p.lexer.units, name, outer) {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Whether the span of `units` holds exactly `expected`.
-fn span_is_units(units: &[u16], span: Span, expected: &[u16]) -> bool {
-    if span.end < span.start || span.end - span.start != expected.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < expected.len() {
-        match (units.get(span.start.saturating_add(i)), expected.get(i)) {
-            (Some(a), Some(b)) => {
-                if a != b {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-        i += 1;
-    }
-    true
 }
 
 /// Adds an Identifier node for `token`.
@@ -485,8 +515,8 @@ pub(crate) fn identifier_node(p: &mut Parser, token: &Token) -> usize {
         Tag::Identifier,
         token.start,
         token.end,
-        token.value.start,
-        token.value.end,
+        token.name as usize,
+        0,
         0,
         0,
         if token.escaped { ast::ESCAPED } else { 0 },
@@ -499,16 +529,19 @@ pub(crate) struct Parsed {
     pub(crate) ast: Ast,
     pub(crate) root: usize,
     pub(crate) units: Vec<u16>,
-    pub(crate) digits: Vec<u8>,
+    pub(crate) names: Names,
 }
 
 /// Parses `source` as a Script (`goals.module` false) or a Module.
-pub(crate) fn parse(source: &[u8], goals: Goals, outer_private: &[Vec<u16>]) -> Result<Parsed, SyntaxError> {
+pub(crate) fn parse(source: &[u8], goals: Goals, outer_private: &[Vec<u8>]) -> Result<Parsed, SyntaxError> {
     if source.len() > crate::lexer::MAX_SOURCE {
         return fail(0, Message::Lexical(crate::lexer::Problem::Encoding));
     }
     let mut p = Parser::new(goals.module);
-    p.outer_private = outer_private.to_vec();
+    for name in outer_private {
+        let number = p.lexer.names.number(name);
+        p.outer_private.put(number);
+    }
     advance(&mut p, source)?;
     let ctx = Context {
         strict: goals.strict || goals.module,
@@ -526,6 +559,7 @@ pub(crate) fn parse(source: &[u8], goals: Goals, outer_private: &[Vec<u16>]) -> 
         static_block: false,
         in_parameters: false,
     };
+    p.scopes.open(true);
     let root = if goals.module {
         module::module_body(&mut p, source, ctx, MAX_DEPTH)?
     } else {
@@ -537,10 +571,13 @@ pub(crate) fn parse(source: &[u8], goals: Goals, outer_private: &[Vec<u16>]) -> 
     if let Some(unresolved) = p.private_uses.get(0) {
         return fail(unresolved.at, Message::UndeclaredPrivateName);
     }
-    let Parser { lexer, ast, token: _, previous_end: _, labels: _, private_names: _, private_uses: _, outer_private: _,
-        class_depth: _, first_yield_or_await: _, first_cover_initializer: _, first_await_word: _ } = p;
-    let Lexer { at: _, module: _, units, digits } = lexer;
-    Ok(Parsed { ast, root, units, digits })
+    for &(name, at) in &p.local_exports {
+        if !p.scopes.declares(name) {
+            return fail(at, Message::UndeclaredExport);
+        }
+    }
+    let Parser { lexer, ast, .. } = p;
+    Ok(Parsed { ast, root, units: lexer.units, names: lexer.names })
 }
 
 /// Parses the parameters and the body of a dynamic function (CreateDynamicFunction, §20.2.1.1.1): each must parse

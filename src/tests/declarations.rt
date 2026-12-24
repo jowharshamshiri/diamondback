@@ -1,0 +1,162 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Declarations that clash, the exports of a module, and names in great number.
+
+use crate::names::{Names, word};
+use crate::parser::{Goals, Message, parse};
+use std::vec::Vec;
+
+const SCRIPT: Goals =
+    Goals { module: false, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false };
+const MODULE: Goals =
+    Goals { module: true, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false };
+
+/// Where `source` declares a name again, or None if it parses.
+#[partial]
+fn clash(source: &str, goals: Goals) -> Option<usize> {
+    match parse(source.as_bytes(), goals, &[]) {
+        Ok(_) => None,
+        Err(error) => {
+            assert!(error.message == Message::Redeclaration);
+            Some(error.at)
+        }
+    }
+}
+
+#[partial]
+fn clashes(sources: &[&str]) {
+    for source in sources {
+        // The name that clashes is the last `x` before the mark.
+        let mark = source.find("/*!*/").unwrap();
+        assert!(clash(source, SCRIPT) == Some(mark.saturating_sub(1)));
+    }
+}
+
+#[partial]
+fn agrees(sources: &[&str], goals: Goals) {
+    for source in sources {
+        assert!(clash(source, goals).is_none());
+    }
+}
+
+#[test]
+#[partial]
+fn section_14_2_1_lexical_names_are_declared_once() {
+    clashes(&[
+        "let x; let x/*!*/;",
+        "const x = 1; class x/*!*/ {}",
+        "let [x, {a: [x/*!*/]}] = y;",
+        "{ let x; { let x; } const x/*!*/ = 1; }",
+        "switch (y) { case 1: let x; default: let x/*!*/; }",
+        "for (let x, x/*!*/;;);",
+        "class A { static { let x; let x/*!*/; } }",
+    ]);
+    agrees(&["let x; { let x; { let x; } } (() => { let x; });", "for (let x of y) { let x; }", "{ let x; } { let x; }"], SCRIPT);
+}
+
+#[test]
+#[partial]
+fn section_14_2_1_a_var_does_not_pass_a_lexical_name() {
+    clashes(&[
+        "let x; var x/*!*/;",
+        "var x; let x/*!*/;",
+        "let x; { { var x/*!*/; } }",
+        "{ { var x; } let x/*!*/; }",
+        "{ function x() {} var x/*!*/; }",
+        "for (let x;;) { var x/*!*/; }",
+        "let x; function x/*!*/() {}",
+        "function x() {} let x/*!*/;",
+        "function f() { { var x; } let x/*!*/; }",
+        // A `var` that a function within declares does not hide one that this function has declared.
+        "{ var x; (function () { var x; }); let x/*!*/; }",
+    ]);
+    agrees(
+        &[
+            "var x; var x; function x() {} function x() {}",
+            "let x; (function () { var x; })",
+            "{ (function () { var x; }); let x; }",
+            "{ let x; } var x;",
+            "var x; { let x; }",
+        ],
+        SCRIPT,
+    );
+}
+
+#[test]
+#[partial]
+fn section_15_2_1_parameters_and_the_names_of_the_body() {
+    clashes(&["function f(x) { let x/*!*/; }", "(x) => { const x/*!*/ = 1; }", "({ a([x]) { class x/*!*/ {} } })"]);
+    agrees(
+        &["function f(x) { var x; function x() {} }", "function f(x, x) {}", "function f(x) { { let x; } }", "function f() { let arguments; }"],
+        SCRIPT,
+    );
+}
+
+#[test]
+#[partial]
+fn annex_b_3_2_functions_in_blocks() {
+    agrees(&["{ function x() {} function x() {} }", "if (y) function x() {} else function x() {}"], SCRIPT);
+    clashes(&["'use strict'; { function x() {} function x/*!*/() {} }", "{ function x() {} function* x/*!*/() {} }"]);
+}
+
+#[test]
+#[partial]
+fn annex_b_3_4_catch_parameters() {
+    agrees(&["try {} catch (x) { var x; }", "try {} catch (x) { { let x; } }", "try {} catch { let x; }"], SCRIPT);
+    clashes(&["try {} catch (x) { let x/*!*/; }", "try {} catch ([x]) { var x/*!*/; }", "try {} catch ([x, x/*!*/]) {}"]);
+}
+
+#[test]
+#[partial]
+fn section_16_2_1_names_of_a_module() {
+    assert!(clash("import x from 'y'; let x;", MODULE) == Some(23));
+    assert!(clash("function x() {} function x() {}", MODULE) == Some(25));
+    assert!(clash("export default function* x() {} var x;", MODULE) == Some(36));
+    agrees(&["export {x}; let x;", "export {x as y}; import x from 'z';", "export {x}; { var x; }", "export {x} from 'y';"], MODULE);
+    for (source, at) in [("export {x};", 8), ("export {x as y}; { let x; }", 8), ("export {x}; (function () { var x; });", 8)] {
+        let error = parse(source.as_bytes(), MODULE, &[]).err().unwrap();
+        assert!(error.message == Message::UndeclaredExport && error.at == at);
+    }
+}
+
+#[test]
+#[partial]
+fn labels_of_a_loop_go_through_other_labels() {
+    let mut source = String::new();
+    for _ in 0..400 {
+        let name = source.len().to_string();
+        source.push_str("a");
+        source.push_str(&name);
+        source.push_str(":");
+    }
+    source.push_str("for (;;) continue a0;");
+    assert!(parse(source.as_bytes(), SCRIPT, &[]).is_ok());
+    assert!(parse(b"a: { b: for (;;) continue a; }", SCRIPT, &[]).err().unwrap().message == Message::Jump);
+}
+
+#[test]
+#[partial]
+fn the_words_have_their_numbers() {
+    let mut names = Names::new();
+    for (number, name) in [(word::BREAK, "break"), (word::WITH, "with"), (word::IMPLEMENTS, "implements"), (word::YIELD, "yield"), (word::TARGET, "target")] {
+        assert!(names.number(name.as_bytes()) == number && names.bytes(number) == name.as_bytes());
+    }
+    assert!(names.len() == word::COUNT);
+}
+
+#[test]
+#[partial]
+fn equal_names_are_one_number_in_a_table_that_grows() {
+    let mut names = Names::new();
+    let mut numbers: Vec<u32> = Vec::new();
+    for i in 0..5000 {
+        numbers.push(names.number(i.to_string().as_bytes()));
+    }
+    assert!(names.len() == word::COUNT + 5000);
+    for i in 0..5000 {
+        let number = *numbers.get(i).unwrap();
+        assert!(names.number(i.to_string().as_bytes()) == number);
+        assert!(names.bytes(number) == i.to_string().as_bytes());
+    }
+}

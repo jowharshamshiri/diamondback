@@ -9,6 +9,7 @@ use crate::ast::{self, Op, Tag};
 use crate::parser::{Context, Message, NONE, Parser, SyntaxError, advance, check_identifier, continue_template, deeper, eat, expect, fail, identifier_node, is_punct, is_word, peek, progressed, relex_regexp, span_is, token_is_word};
 use crate::function;
 use crate::lexer::{Kind, Punct, Span, Token};
+use crate::names::word;
 use std::vec::Vec;
 
 /// Expression: assignment expressions separated by commas.
@@ -71,7 +72,7 @@ fn ends_operand(p: &Parser) -> bool {
                 || punct == Punct::Question
         }
         Kind::TemplateMiddle | Kind::TemplateTail => true,
-        _ => is_word(p, b"in") || is_word(p, b"of"),
+        _ => is_word(p, word::IN) || is_word(p, word::OF),
     }
 }
 
@@ -113,7 +114,7 @@ fn note_yield_or_await(p: &mut Parser, at: usize) {
 pub(crate) fn assignment(p: &mut Parser, source: &[u8], ctx: Context, depth: u32, cover: bool) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
     let start = p.token.start;
-    if ctx.yield_expression && is_word(p, b"yield") {
+    if ctx.yield_expression && is_word(p, word::YIELD) {
         return yield_expression(p, source, ctx, d);
     }
     // `x => …` and `async x => …`.
@@ -124,8 +125,8 @@ pub(crate) fn assignment(p: &mut Parser, source: &[u8], ctx: Context, depth: u32
             advance(p, source)?;
             return function::arrow_from_identifier(p, source, ctx, d, &name, false, start);
         }
-        if is_word(p, b"async") && next.kind == Kind::Identifier && !next.newline_before
-            && !token_is_word(p, &next, b"function")
+        if is_word(p, word::ASYNC) && next.kind == Kind::Identifier && !next.newline_before
+            && !token_is_word(&next, word::FUNCTION)
         {
             let saved_at = p.lexer.at;
             let saved_token = p.token;
@@ -260,10 +261,10 @@ fn conditional(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Resul
 
 /// The binary operator of the current token and its precedence, if it is one that `ctx` allows.
 fn binary_operator(p: &Parser, ctx: Context) -> Option<(Op, u32)> {
-    if is_word(p, b"in") {
+    if is_word(p, word::IN) {
         return if ctx.in_operator { Some((Op::In, 8)) } else { None };
     }
-    if is_word(p, b"instanceof") {
+    if is_word(p, word::INSTANCEOF) {
         return Some((Op::Instanceof, 8));
     }
     let Kind::Punct(punct) = p.token.kind else { return None };
@@ -317,7 +318,7 @@ fn binary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32, minimum: u32)
     let mut left = if p.token.kind == Kind::PrivateName {
         // `#x in o` (§13.10): a private name stands only before `in`.
         let name = private_name_reference(p, source)?;
-        if !is_word(p, b"in") || !ctx.in_operator || minimum >= 8 {
+        if !is_word(p, word::IN) || !ctx.in_operator || minimum >= 8 {
             return fail(start, Message::Unexpected);
         }
         advance(p, source)?;
@@ -363,11 +364,11 @@ fn binary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32, minimum: u32)
 fn unary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
     let start = p.token.start;
-    let op = if is_word(p, b"delete") {
+    let op = if is_word(p, word::DELETE) {
         Some(Op::Delete)
-    } else if is_word(p, b"void") {
+    } else if is_word(p, word::VOID) {
         Some(Op::Void)
-    } else if is_word(p, b"typeof") {
+    } else if is_word(p, word::TYPEOF) {
         Some(Op::Typeof)
     } else if is_punct(&p.token, Punct::Plus) {
         Some(Op::Positive)
@@ -391,7 +392,7 @@ fn unary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usiz
         }
         return Ok(p.ast.add(ast::node(Tag::Unary, start, p.previous_end, operand, 0, 0, 0, op as u32)));
     }
-    if is_word(p, b"await") && (ctx.await_expression || ctx.static_block) {
+    if is_word(p, word::AWAIT) && (ctx.await_expression || ctx.static_block) {
         if ctx.static_block || ctx.in_parameters {
             return fail(start, Message::YieldOrAwait);
         }
@@ -484,8 +485,7 @@ pub(crate) fn require_simple_target(p: &Parser, index: usize, ctx: Context) -> R
         let Some(node) = p.ast.get(at) else { return fail(0, Message::InvalidTarget) };
         match node.tag {
             Tag::Identifier => {
-                let span = Span { start: node.a, end: node.b };
-                if ctx.strict && (span_is(&p.lexer.units, span, b"eval") || span_is(&p.lexer.units, span, b"arguments")) {
+                if ctx.strict && (node.a == word::EVAL as usize || node.a == word::ARGUMENTS as usize) {
                     return fail(node.start, Message::StrictEvalOrArguments);
                 }
                 return Ok(());
@@ -714,12 +714,13 @@ pub(crate) fn check_binding_name(p: &Parser, index: usize, ctx: Context) -> Resu
         escaped: node.flags & ast::ESCAPED != 0,
         legacy: false,
         cooked: true,
-        value: Span { start: node.a, end: node.b },
+        name: u32::try_from(node.a).unwrap_or(crate::names::NO_NAME),
+        value: crate::lexer::EMPTY,
         raw: crate::lexer::EMPTY,
         number: 0,
         radix: 10,
     };
-    check_identifier(p, &token, ctx, true)
+    check_identifier(&token, ctx, true)
 }
 
 /// A private name in an expression (`this.#x`, `#x in o`): records its use, to be checked against the private
@@ -728,17 +729,15 @@ pub(crate) fn private_name_reference(p: &mut Parser, source: &[u8]) -> Result<us
     let token = p.token;
     if p.class_depth == 0 {
         // Outside every class of the source: valid only in a direct eval in a class that declares it.
-        if !crate::parser::outer_declares(p, token.value) {
+        if !p.outer_private.has(token.name) {
             return fail(token.start, Message::UndeclaredPrivateName);
         }
-        let name = p.ast.add(ast::node(Tag::PrivateName, token.start, token.end, token.value.start, token.value.end,
-            0, 0, 0));
+        let name = p.ast.add(ast::node(Tag::PrivateName, token.start, token.end, token.name as usize, 0, 0, 0, 0));
         advance(p, source)?;
         return Ok(name);
     }
-    p.private_uses.push(crate::parser::PrivateUse { name: token.value, at: token.start, class_depth: p.class_depth });
-    let name = p.ast.add(ast::node(Tag::PrivateName, token.start, token.end, token.value.start, token.value.end,
-        0, 0, 0));
+    p.private_uses.push(crate::parser::PrivateUse { name: token.name, at: token.start, class_depth: p.class_depth });
+    let name = p.ast.add(ast::node(Tag::PrivateName, token.start, token.end, token.name as usize, 0, 0, 0, 0));
     advance(p, source)?;
     Ok(name)
 }
@@ -748,11 +747,11 @@ pub(crate) fn private_name_reference(p: &mut Parser, source: &[u8]) -> Result<us
 fn left_hand_side(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
     let start = p.token.start;
-    let mut object = if is_word(p, b"new") {
+    let mut object = if is_word(p, word::NEW) {
         new_expression(p, source, ctx, d)?
-    } else if is_word(p, b"super") {
+    } else if is_word(p, word::SUPER) {
         super_expression(p, source, ctx, true)?
-    } else if is_word(p, b"import") {
+    } else if is_word(p, word::IMPORT) {
         import_expression(p, source, ctx, d)?
     } else {
         primary(p, source, ctx, d)?
@@ -767,7 +766,7 @@ fn left_hand_side(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
     }
     let mut chained = false;
     let is_async_word = tag_of(p, object) == Tag::Identifier
-        && span_is(&p.lexer.units, node_span(p, object), b"async")
+        && name_of_node(p, object) == word::ASYNC as usize
         && !is_escaped(p, object);
     let mut first_call = true;
     loop {
@@ -832,10 +831,11 @@ fn left_hand_side(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
     Ok(object)
 }
 
-fn node_span(p: &Parser, index: usize) -> Span {
+/// The number of the name that the Identifier node `index` has.
+fn name_of_node(p: &Parser, index: usize) -> usize {
     match p.ast.get(index) {
-        Some(node) => Span { start: node.a, end: node.b },
-        None => crate::lexer::EMPTY,
+        Some(node) => node.a,
+        None => ast::NOTHING,
     }
 }
 
@@ -848,9 +848,9 @@ fn member_name(p: &mut Parser, source: &[u8], object: usize, start: usize, flags
     if p.token.kind != Kind::Identifier {
         return fail(p.token.start, Message::Unexpected);
     }
-    let name = p.token.value;
+    let name = p.token.name as usize;
     advance(p, source)?;
-    Ok(p.ast.add(ast::node(Tag::Member, start, p.previous_end, object, name.start, name.end, 0, flags)))
+    Ok(p.ast.add(ast::node(Tag::Member, start, p.previous_end, object, name, 0, 0, flags)))
 }
 
 /// Arguments: `(`, assignment expressions and spreads separated by commas, a trailing comma, `)`.
@@ -885,7 +885,7 @@ fn new_expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
     advance(p, source)?;
     if is_punct(&p.token, Punct::Dot) {
         advance(p, source)?;
-        if !is_word(p, b"target") {
+        if !is_word(p, word::TARGET) {
             return fail(p.token.start, Message::Unexpected);
         }
         if !ctx.new_target {
@@ -895,11 +895,11 @@ fn new_expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
         return Ok(p.ast.add(ast::leaf(Tag::NewTarget, start, p.previous_end)));
     }
     let callee_start = p.token.start;
-    let mut callee = if is_word(p, b"new") {
+    let mut callee = if is_word(p, word::NEW) {
         new_expression(p, source, ctx, d)?
-    } else if is_word(p, b"super") {
+    } else if is_word(p, word::SUPER) {
         super_expression(p, source, ctx, false)?
-    } else if is_word(p, b"import") {
+    } else if is_word(p, word::IMPORT) {
         let after = peek(p, source)?;
         if !is_punct(&after, Punct::Dot) {
             // `new import(…)` is not a constructor call.
@@ -972,7 +972,7 @@ fn import_expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) ->
     advance(p, source)?;
     if is_punct(&p.token, Punct::Dot) {
         advance(p, source)?;
-        if !is_word(p, b"meta") {
+        if !is_word(p, word::META) {
             return fail(p.token.start, Message::Unexpected);
         }
         if !ctx.module {
@@ -1004,41 +1004,41 @@ fn primary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<us
     match token.kind {
         Kind::Identifier => {
             if !token.escaped {
-                if is_word(p, b"this") {
+                if is_word(p, word::THIS) {
                     advance(p, source)?;
                     return Ok(p.ast.add(ast::leaf(Tag::This, start, p.previous_end)));
                 }
-                if is_word(p, b"null") {
+                if is_word(p, word::NULL) {
                     advance(p, source)?;
                     return Ok(p.ast.add(ast::leaf(Tag::Null, start, p.previous_end)));
                 }
-                if is_word(p, b"true") {
+                if is_word(p, word::TRUE) {
                     advance(p, source)?;
                     return Ok(p.ast.add(ast::leaf(Tag::True, start, p.previous_end)));
                 }
-                if is_word(p, b"false") {
+                if is_word(p, word::FALSE) {
                     advance(p, source)?;
                     return Ok(p.ast.add(ast::leaf(Tag::False, start, p.previous_end)));
                 }
-                if is_word(p, b"function") {
+                if is_word(p, word::FUNCTION) {
                     return function::function_expression(p, source, ctx, d, false, start);
                 }
-                if is_word(p, b"class") {
+                if is_word(p, word::CLASS) {
                     return function::class(p, source, ctx, d, false);
                 }
-                if is_word(p, b"async") {
+                if is_word(p, word::ASYNC) {
                     let next = peek(p, source)?;
-                    if token_is_word(p, &next, b"function") && !next.newline_before {
+                    if token_is_word(&next, word::FUNCTION) && !next.newline_before {
                         advance(p, source)?;
                         return function::function_expression(p, source, ctx, d, true, start);
                     }
                 }
-                if is_word(p, b"let") && ctx.strict {
+                if is_word(p, word::LET) && ctx.strict {
                     return fail(start, Message::ReservedWord);
                 }
             }
-            check_identifier(p, &token, ctx, false)?;
-            if span_is(&p.lexer.units, token.value, b"await") && p.first_await_word == NONE {
+            check_identifier(&token, ctx, false)?;
+            if token.name == word::AWAIT && p.first_await_word == NONE {
                 p.first_await_word = start;
             }
             advance(p, source)?;
@@ -1053,7 +1053,7 @@ fn primary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<us
         }
         Kind::BigInt => {
             advance(p, source)?;
-            Ok(p.ast.add(ast::node(Tag::BigInt, start, p.previous_end, token.value.start, token.value.end,
+            Ok(p.ast.add(ast::node(Tag::BigInt, start, p.previous_end, token.name as usize, 0,
                 token.radix as usize, 0, 0)))
         }
         Kind::String => {
@@ -1184,9 +1184,9 @@ pub(crate) fn binding_target_expression(p: &mut Parser, source: &[u8], ctx: Cont
     if token.kind != Kind::Identifier {
         return fail(token.start, Message::Unexpected);
     }
-    check_identifier(p, &token, ctx, false)?;
+    check_identifier(&token, ctx, false)?;
     // A rest parameter named `await` counts as the cover's other `await` names do (§15.9.1).
-    if span_is(&p.lexer.units, token.value, b"await") && p.first_await_word == NONE {
+    if token.name == word::AWAIT && p.first_await_word == NONE {
         p.first_await_word = token.start;
     }
     advance(p, source)?;
@@ -1256,7 +1256,7 @@ pub(crate) fn property_name(p: &mut Parser, source: &[u8], ctx: Context, depth: 
         }
         Kind::BigInt => {
             advance(p, source)?;
-            Ok((p.ast.add(ast::node(Tag::BigInt, token.start, token.end, token.value.start, token.value.end,
+            Ok((p.ast.add(ast::node(Tag::BigInt, token.start, token.end, token.name as usize, 0,
                 token.radix as usize, 0, 0)), false))
         }
         Kind::Punct(Punct::LeftBracket) => {
@@ -1315,6 +1315,14 @@ fn object_literal(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
     Ok(p.ast.add(ast::node(Tag::Object, start, p.previous_end, list, 0, 0, 0, flags)))
 }
 
+/// Whether the property name `token` is `__proto__`.
+fn is_proto_name(p: &Parser, token: &Token) -> bool {
+    match token.kind {
+        Kind::Identifier => p.lexer.names.bytes(token.name) == b"__proto__",
+        _ => span_is(&p.lexer.units, token.value, b"__proto__"),
+    }
+}
+
 /// One property of an object literal, other than a spread.
 fn object_property(
     p: &mut Parser,
@@ -1338,13 +1346,13 @@ fn object_property(
             _ => false,
         };
         if next_begins_name {
-            if is_word(p, b"get") && !is_punct(&next, Punct::Star) {
+            if is_word(p, word::GET) && !is_punct(&next, Punct::Star) {
                 accessor = ast::PROPERTY_GET;
                 advance(p, source)?;
-            } else if is_word(p, b"set") && !is_punct(&next, Punct::Star) {
+            } else if is_word(p, word::SET) && !is_punct(&next, Punct::Star) {
                 accessor = ast::PROPERTY_SET;
                 advance(p, source)?;
-            } else if is_word(p, b"async") && !next.newline_before {
+            } else if is_word(p, word::ASYNC) && !next.newline_before {
                 is_async = true;
                 advance(p, source)?;
             }
@@ -1385,7 +1393,7 @@ fn object_property(
         advance(p, source)?;
         let value = assignment(p, source, ctx, d, true)?;
         let is_proto = !computed && key_token.kind != Kind::Number && key_token.kind != Kind::BigInt
-            && span_is(&p.lexer.units, key_token.value, b"__proto__");
+            && is_proto_name(p, &key_token);
         let kind = if is_proto { ast::PROPERTY_PROTO } else { ast::PROPERTY_INIT };
         if is_proto {
             if *proto_seen && p.first_cover_initializer == NONE {
@@ -1400,7 +1408,7 @@ fn object_property(
     if key_token.kind != Kind::Identifier || computed {
         return fail(key_token.start, Message::Unexpected);
     }
-    check_identifier(p, &key_token, ctx, false)?;
+    check_identifier(&key_token, ctx, false)?;
     let value = identifier_node(p, &key_token);
     if is_punct(&p.token, Punct::Assign) {
         if p.first_cover_initializer == NONE {

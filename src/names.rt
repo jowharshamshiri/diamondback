@@ -1,0 +1,228 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The names of a source, each a number: equal names have equal numbers, so that comparing two takes one step.
+
+use std::collections::BTreeMap;
+use std::vec::Vec;
+
+/// The names that the grammar speaks of, which every table begins with.
+pub(crate) mod word {
+    pub(crate) const COUNT: usize = 58;
+    /// The words that are reserved everywhere (section 12.7.2) but `await` and `yield` come first,
+    pub(crate) const RESERVED: u32 = 36;
+    /// and those that strict code also reserves next.
+    pub(crate) const STRICT_RESERVED: u32 = 45;
+
+    pub(crate) const ALL: [&str; COUNT] = [
+        "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum",
+        "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null",
+        "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "implements",
+        "interface", "let", "package", "private", "protected", "public", "static", "yield", "arguments", "as", "async",
+        "await", "constructor", "eval", "from", "get", "meta", "of", "prototype", "set", "target",
+    ];
+
+    pub(crate) const BREAK: u32 = 0;
+    pub(crate) const CASE: u32 = 1;
+    pub(crate) const CATCH: u32 = 2;
+    pub(crate) const CLASS: u32 = 3;
+    pub(crate) const CONST: u32 = 4;
+    pub(crate) const CONTINUE: u32 = 5;
+    pub(crate) const DEBUGGER: u32 = 6;
+    pub(crate) const DEFAULT: u32 = 7;
+    pub(crate) const DELETE: u32 = 8;
+    pub(crate) const DO: u32 = 9;
+    pub(crate) const ELSE: u32 = 10;
+    pub(crate) const ENUM: u32 = 11;
+    pub(crate) const EXPORT: u32 = 12;
+    pub(crate) const EXTENDS: u32 = 13;
+    pub(crate) const FALSE: u32 = 14;
+    pub(crate) const FINALLY: u32 = 15;
+    pub(crate) const FOR: u32 = 16;
+    pub(crate) const FUNCTION: u32 = 17;
+    pub(crate) const IF: u32 = 18;
+    pub(crate) const IMPORT: u32 = 19;
+    pub(crate) const IN: u32 = 20;
+    pub(crate) const INSTANCEOF: u32 = 21;
+    pub(crate) const NEW: u32 = 22;
+    pub(crate) const NULL: u32 = 23;
+    pub(crate) const RETURN: u32 = 24;
+    pub(crate) const SUPER: u32 = 25;
+    pub(crate) const SWITCH: u32 = 26;
+    pub(crate) const THIS: u32 = 27;
+    pub(crate) const THROW: u32 = 28;
+    pub(crate) const TRUE: u32 = 29;
+    pub(crate) const TRY: u32 = 30;
+    pub(crate) const TYPEOF: u32 = 31;
+    pub(crate) const VAR: u32 = 32;
+    pub(crate) const VOID: u32 = 33;
+    pub(crate) const WHILE: u32 = 34;
+    pub(crate) const WITH: u32 = 35;
+    pub(crate) const IMPLEMENTS: u32 = 36;
+    pub(crate) const INTERFACE: u32 = 37;
+    pub(crate) const LET: u32 = 38;
+    pub(crate) const PACKAGE: u32 = 39;
+    pub(crate) const PRIVATE: u32 = 40;
+    pub(crate) const PROTECTED: u32 = 41;
+    pub(crate) const PUBLIC: u32 = 42;
+    pub(crate) const STATIC: u32 = 43;
+    pub(crate) const YIELD: u32 = 44;
+    pub(crate) const ARGUMENTS: u32 = 45;
+    pub(crate) const AS: u32 = 46;
+    pub(crate) const ASYNC: u32 = 47;
+    pub(crate) const AWAIT: u32 = 48;
+    pub(crate) const CONSTRUCTOR: u32 = 49;
+    pub(crate) const EVAL: u32 = 50;
+    pub(crate) const FROM: u32 = 51;
+    pub(crate) const GET: u32 = 52;
+    pub(crate) const META: u32 = 53;
+    pub(crate) const OF: u32 = 54;
+    pub(crate) const PROTOTYPE: u32 = 55;
+    pub(crate) const SET: u32 = 56;
+    pub(crate) const TARGET: u32 = 57;
+}
+
+/// What stands for no name.
+pub(crate) const NO_NAME: u32 = u32::MAX;
+
+/// How many places of the hash table a name is looked for in.
+const PROBES: usize = 8;
+
+/// The names met so far.
+///
+/// A name is found in the hash table within `PROBES` steps, or else in a map whose steps grow with the logarithm of its
+/// size: so no choice of names makes the table slow.
+#[derive(Drop)]
+pub(crate) struct Names {
+    /// The names' bytes, one after another, and where each ends. They are UTF-8, but that a string's may hold surrogates
+    /// in their three-byte form.
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+    hashes: Vec<u64>,
+    /// A number and one, or 0 for a free place. The length is a power of two.
+    places: Vec<u32>,
+    /// The names that found no free place.
+    others: BTreeMap<Vec<u8>, u32>,
+}
+
+fn hash(name: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name {
+        hash = (hash ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^ (hash >> 32)
+}
+
+impl Names {
+    pub(crate) fn new() -> Names {
+        let mut names =
+            Names { bytes: Vec::new(), ends: Vec::new(), hashes: Vec::new(), places: Vec::new(), others: BTreeMap::new() };
+        names.places.resize(256, 0);
+        for name in word::ALL {
+            names.number(name.as_bytes());
+        }
+        names
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// The bytes of the name `number`, or none if there is no such name.
+    pub(crate) fn bytes(&self, number: u32) -> &[u8] {
+        let index = number as usize;
+        let end = match self.ends.get(index) {
+            Some(&end) => end,
+            None => return &[],
+        };
+        let start = if index == 0 { 0 } else { self.ends[index - 1] };
+        match self.bytes.get(start..end) {
+            Some(bytes) => bytes,
+            None => &[],
+        }
+    }
+
+    /// The number of `name`, which it gets now if it is new.
+    pub(crate) fn number(&mut self, name: &[u8]) -> u32 {
+        let hash = hash(name);
+        let mut free = None;
+        let mut step = 0;
+        while step < PROBES {
+            let place = (hash as usize & self.places.len().saturating_sub(1)).wrapping_add(step);
+            let place = if place >= self.places.len() { place - self.places.len() } else { place };
+            match self.places.get(place) {
+                Some(&0) => {
+                    free = Some(place);
+                    break;
+                }
+                Some(&taken) => {
+                    let number = taken - 1;
+                    if self.hashes.get(number as usize) == Some(&hash) && self.bytes(number) == name {
+                        return number;
+                    }
+                }
+                None => break,
+            }
+            step += 1;
+        }
+        // A place once taken stays so, so a name for which there is a free one is not among the others.
+        if free.is_none() {
+            if let Some(&number) = self.others.get(name) {
+                return number;
+            }
+        }
+        let number = match u32::try_from(self.ends.len()) {
+            Ok(number) if number < NO_NAME => number,
+            _ => return NO_NAME,
+        };
+        self.bytes.extend_from_slice(name);
+        self.ends.push(self.bytes.len());
+        self.hashes.push(hash);
+        match free {
+            Some(place) => {
+                if let Some(slot) = self.places.get_mut(place) {
+                    *slot = number.saturating_add(1);
+                }
+            }
+            None => {
+                self.others.insert(name.to_vec(), number);
+            }
+        }
+        if self.ends.len() > self.places.len() / 2 {
+            self.grow();
+        }
+        number
+    }
+
+    /// Doubles the hash table, and looks for a place in it for every name.
+    fn grow(&mut self) {
+        let length = self.places.len().saturating_mul(2);
+        let mut places: Vec<u32> = Vec::new();
+        places.resize(length, 0);
+        let mut others = BTreeMap::new();
+        let mut index = 0;
+        while index < self.hashes.len() {
+            let number = u32::try_from(index).unwrap_or(NO_NAME);
+            let first = self.hashes[index] as usize & length.saturating_sub(1);
+            let mut placed = false;
+            let mut step = 0;
+            while step < PROBES && !placed {
+                let place = first.wrapping_add(step);
+                let place = if place >= length { place.wrapping_sub(length) } else { place };
+                if let Some(slot) = places.get_mut(place) {
+                    if *slot == 0 {
+                        *slot = number.saturating_add(1);
+                        placed = true;
+                    }
+                }
+                step += 1;
+            }
+            if !placed {
+                others.insert(self.bytes(number).to_vec(), number);
+            }
+            index += 1;
+        }
+        self.places = places;
+        self.others = others;
+    }
+}

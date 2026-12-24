@@ -2,15 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Modules (ECMA-262 §16.2): the module body, import and export declarations with import attributes, and the early
-//! errors on exported names. Whether a name that `export { x }` exports is declared is checked by the scope pass,
-//! which knows every declaration of the module.
+//! errors on exported names. Whether a name that `export { x }` exports is declared is known at the module's end.
 
 use crate::ast::{self, Tag};
 use crate::expression::{self, string_node};
 use crate::function::{self, bound_names};
 use crate::statement::{statement_list_item, variable_declaration};
-use crate::parser::{Context, Message, Parser, SyntaxError, advance, check_identifier, deeper, eat, expect, fail, identifier_node, is_punct, is_word, peek, progressed, same_name, semicolon, token_is_word};
+use crate::parser::{Context, Message, Parser, SyntaxError, advance, check_identifier, deeper, eat, expect, fail, identifier_node, is_punct, is_word, peek, progressed, semicolon, token_is_word, begin_list, bind, is_listed, name_of_token};
+use crate::scope;
 use crate::lexer::{Kind, Punct, Span, Token};
+use crate::names::{NO_NAME, word};
 use std::vec::Vec;
 
 /// A Module: import and export declarations, statements and declarations, up to the end. Module code is strict
@@ -19,10 +20,9 @@ pub(crate) fn module_body(p: &mut Parser, source: &[u8], ctx: Context, depth: u3
     let d = deeper(depth, p.token.start)?;
     let start = p.token.start;
     let mut items: Vec<usize> = Vec::new();
-    let mut exported: Vec<(Span, usize)> = Vec::new();
     while p.token.kind != Kind::End {
         let before = p.token.start;
-        if is_word(p, b"import") {
+        if is_word(p, word::IMPORT) {
             let next = peek(p, source)?;
             if !is_punct(&next, Punct::LeftParen) && !is_punct(&next, Punct::Dot) {
                 items.push(import_declaration(p, source, ctx, d)?);
@@ -30,8 +30,8 @@ pub(crate) fn module_body(p: &mut Parser, source: &[u8], ctx: Context, depth: u3
                 continue;
             }
         }
-        if is_word(p, b"export") {
-            items.push(export_declaration(p, source, ctx, d, &mut exported)?);
+        if is_word(p, word::EXPORT) {
+            items.push(export_declaration(p, source, ctx, d)?);
             progressed(p, source, before)?;
             continue;
         }
@@ -85,16 +85,19 @@ fn module_export_name(p: &mut Parser, source: &[u8]) -> Result<usize, SyntaxErro
     }
 }
 
-fn name_of(p: &Parser, index: usize) -> (Span, usize, Tag) {
-    match p.ast.get(index) {
-        Some(node) => (Span { start: node.a, end: node.b }, node.start, node.tag),
-        None => (crate::lexer::EMPTY, 0, Tag::Nothing),
+/// The number of the name that an Identifier or a String node gives, and where it stands.
+fn name_of(p: &mut Parser, index: usize) -> (u32, usize) {
+    let Some(node) = p.ast.get(index) else { return (NO_NAME, 0) };
+    if node.tag == Tag::String {
+        let bytes = crate::text::utf8_of(&p.lexer.units, Span { start: node.a, end: node.b });
+        return (p.lexer.names.number(&bytes), node.start);
     }
+    (u32::try_from(node.a).unwrap_or(NO_NAME), node.start)
 }
 
 /// `from` and the module specifier, a string literal.
 fn from_clause(p: &mut Parser, source: &[u8]) -> Result<usize, SyntaxError> {
-    if !is_word(p, b"from") {
+    if !is_word(p, word::FROM) {
         return fail(p.token.start, Message::Unexpected);
     }
     advance(p, source)?;
@@ -113,12 +116,12 @@ fn specifier(p: &mut Parser, source: &[u8]) -> Result<usize, SyntaxError> {
 /// An optional `with { key: "value", … }` clause: keys are identifier names or strings, each once.
 fn attributes(p: &mut Parser, source: &[u8]) -> Result<usize, SyntaxError> {
     let mut items: Vec<usize> = Vec::new();
-    if !is_word(p, b"with") {
+    if !is_word(p, word::WITH) {
         return Ok(p.ast.add_list(&items));
     }
     advance(p, source)?;
     expect(p, source, Punct::LeftBrace)?;
-    let mut keys: Vec<Span> = Vec::new();
+    begin_list(p);
     while !is_punct(&p.token, Punct::RightBrace) {
         let before = p.token.start;
         let key_token = p.token;
@@ -131,14 +134,10 @@ fn attributes(p: &mut Parser, source: &[u8]) -> Result<usize, SyntaxError> {
         } else {
             return fail(key_token.start, Message::Unexpected);
         };
-        let mut i = 0;
-        while i < keys.len() {
-            if same_name(&p.lexer.units, keys[i], key_token.value) {
-                return fail(key_token.start, Message::Module);
-            }
-            i += 1;
+        let name = name_of_token(p, &key_token);
+        if is_listed(p, name) {
+            return fail(key_token.start, Message::Module);
         }
-        keys.push(key_token.value);
         expect(p, source, Punct::Colon)?;
         let value_token = p.token;
         if value_token.kind != Kind::String {
@@ -162,8 +161,9 @@ fn import_binding(p: &mut Parser, source: &[u8], ctx: Context) -> Result<usize, 
     if token.kind != Kind::Identifier {
         return fail(token.start, Message::Unexpected);
     }
-    check_identifier(p, &token, ctx, true)?;
+    check_identifier(&token, ctx, true)?;
     advance(p, source)?;
+    bind(p, token.name, scope::Kind::Lexical, token.start)?;
     Ok(identifier_node(p, &token))
 }
 
@@ -186,11 +186,11 @@ fn import_declaration(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -
     let mut needs_more = true;
     if p.token.kind == Kind::Identifier {
         let local = import_binding(p, source, ctx)?;
-        let (_, at, _) = name_of(p, local);
+        let (_, at) = name_of(p, local);
         specifiers.push(p.ast.add(ast::node(Tag::ImportSpecifier, at, p.previous_end, ast::NOTHING, local, 0, 0,
             ast::IMPORT_DEFAULT)));
         needs_more = eat(p, source, Punct::Comma)?;
-        if !needs_more && !is_word(p, b"from") {
+        if !needs_more && !is_word(p, word::FROM) {
             return fail(p.token.start, Message::Unexpected);
         }
     }
@@ -198,7 +198,7 @@ fn import_declaration(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -
         if is_punct(&p.token, Punct::Star) {
             let at = p.token.start;
             advance(p, source)?;
-            if !is_word(p, b"as") {
+            if !is_word(p, word::AS) {
                 return fail(p.token.start, Message::Unexpected);
             }
             advance(p, source)?;
@@ -212,7 +212,7 @@ fn import_declaration(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -
                 let at = p.token.start;
                 let name_token = p.token;
                 let imported = module_export_name(p, source)?;
-                let local = if is_word(p, b"as") {
+                let local = if is_word(p, word::AS) {
                     advance(p, source)?;
                     import_binding(p, source, ctx)?
                 } else {
@@ -220,7 +220,8 @@ fn import_declaration(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -
                     if name_token.kind != Kind::Identifier {
                         return fail(at, Message::Module);
                     }
-                    check_identifier(p, &name_token, ctx, true)?;
+                    check_identifier(&name_token, ctx, true)?;
+                    bind(p, name_token.name, scope::Kind::Lexical, name_token.start)?;
                     identifier_node(p, &name_token)
                 };
                 specifiers.push(p.ast.add(ast::node(Tag::ImportSpecifier, at, p.previous_end, imported, local, 0, 0,
@@ -243,28 +244,8 @@ fn import_declaration(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -
 }
 
 /// Records an exported name, refusing one exported twice.
-fn export_name(p: &Parser, exported: &mut Vec<(Span, usize)>, name: Span, at: usize) -> Result<(), SyntaxError> {
-    let mut i = 0;
-    while i < exported.len() {
-        if same_name(&p.lexer.units, exported[i].0, name) {
-            return fail(at, Message::Module);
-        }
-        i += 1;
-    }
-    exported.push((name, at));
-    Ok(())
-}
-
-/// The span of the units "default", which the lexer holds once an identifier `default` has been read.
-fn default_name(p: &mut Parser) -> Span {
-    let start = p.lexer.units.len();
-    let word = b"default";
-    let mut i = 0;
-    while i < word.len() {
-        p.lexer.units.push(word[i] as u16);
-        i += 1;
-    }
-    Span { start, end: p.lexer.units.len() }
+fn export_name(p: &mut Parser, name: u32, at: usize) -> Result<(), SyntaxError> {
+    if p.exported.put(name) { Ok(()) } else { fail(at, Message::Module) }
 }
 
 /// ExportDeclaration in its forms.
@@ -273,7 +254,6 @@ fn export_declaration(
     source: &[u8],
     ctx: Context,
     depth: u32,
-    exported: &mut Vec<(Span, usize)>,
 ) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
     let start = p.token.start;
@@ -284,11 +264,11 @@ fn export_declaration(
     if is_punct(&p.token, Punct::Star) {
         advance(p, source)?;
         let mut alias = ast::NOTHING;
-        if is_word(p, b"as") {
+        if is_word(p, word::AS) {
             advance(p, source)?;
             alias = module_export_name(p, source)?;
-            let (name, at, _) = name_of(p, alias);
-            export_name(p, exported, name, at)?;
+            let (name, at) = name_of(p, alias);
+            export_name(p, name, at)?;
         }
         let module = from_clause(p, source)?;
         let with = attributes(p, source)?;
@@ -304,14 +284,14 @@ fn export_declaration(
             let at = p.token.start;
             let local_token = p.token;
             let local = module_export_name(p, source)?;
-            let exported_name = if is_word(p, b"as") {
+            let exported_name = if is_word(p, word::AS) {
                 advance(p, source)?;
                 module_export_name(p, source)?
             } else {
                 local
             };
-            let (name, name_at, _) = name_of(p, exported_name);
-            export_name(p, exported, name, name_at)?;
+            let (name, name_at) = name_of(p, exported_name);
+            export_name(p, name, name_at)?;
             local_tokens.push(local_token);
             specifiers.push(p.ast.add(ast::node(Tag::ExportSpecifier, at, p.previous_end, local, exported_name, 0, 0,
                 0)));
@@ -323,7 +303,7 @@ fn export_declaration(
         advance(p, source)?;
         let mut module = ast::NOTHING;
         let mut with = ast::NOTHING;
-        if is_word(p, b"from") {
+        if is_word(p, word::FROM) {
             module = from_clause(p, source)?;
             with = attributes(p, source)?;
         } else {
@@ -334,7 +314,8 @@ fn export_declaration(
                 if token.kind != Kind::Identifier {
                     return fail(token.start, Message::Module);
                 }
-                check_identifier(p, &token, ctx, false)?;
+                check_identifier(&token, ctx, false)?;
+                p.local_exports.push((token.name, token.start));
                 i += 1;
             }
         }
@@ -342,26 +323,25 @@ fn export_declaration(
         let list = p.ast.add_list(&specifiers);
         return Ok(p.ast.add(ast::node(Tag::ExportNamed, start, p.previous_end, list, module, with, 0, 0)));
     }
-    if is_word(p, b"default") {
+    if is_word(p, word::DEFAULT) {
         let default_token = p.token;
         advance(p, source)?;
-        let name = default_name(p);
-        export_name(p, exported, name, default_token.start)?;
+        export_name(p, word::DEFAULT, default_token.start)?;
         let declaration_start = p.token.start;
-        let async_function = if is_word(p, b"async") {
+        let async_function = if is_word(p, word::ASYNC) {
             let next = peek(p, source)?;
-            token_is_word(p, &next, b"function") && !next.newline_before
+            token_is_word(&next, word::FUNCTION) && !next.newline_before
         } else {
             false
         };
-        let value = if is_word(p, b"function") {
+        let value = if is_word(p, word::FUNCTION) {
             default_function(p, source, ctx, d, false, declaration_start)?
         } else if async_function {
             advance(p, source)?;
             default_function(p, source, ctx, d, true, declaration_start)?
-        } else if is_word(p, b"class") {
+        } else if is_word(p, word::CLASS) {
             let next = peek(p, source)?;
-            let named = next.kind == Kind::Identifier && !token_is_word(p, &next, b"extends");
+            let named = next.kind == Kind::Identifier && !token_is_word(&next, word::EXTENDS);
             function::class(p, source, ctx, d, named)?
         } else {
             let value = expression::assignment(p, source, with_in(ctx), d, false)?;
@@ -371,25 +351,25 @@ fn export_declaration(
         return Ok(p.ast.add(ast::node(Tag::ExportDefault, start, p.previous_end, value, 0, 0, 0, 0)));
     }
     // `export` and a declaration: its bound names are exported.
-    let declaration = if is_word(p, b"var") {
+    let declaration = if is_word(p, word::VAR) {
         let declaration_start = p.token.start;
         advance(p, source)?;
         let value = variable_declaration(p, source, ctx, d, ast::DECLARE_VAR, declaration_start, false)?;
         semicolon(p, source)?;
         value
-    } else if is_word(p, b"let") || is_word(p, b"const") {
-        let kind = if is_word(p, b"const") { ast::DECLARE_CONST } else { ast::DECLARE_LET };
+    } else if is_word(p, word::LET) || is_word(p, word::CONST) {
+        let kind = if is_word(p, word::CONST) { ast::DECLARE_CONST } else { ast::DECLARE_LET };
         let declaration_start = p.token.start;
         advance(p, source)?;
         let value = variable_declaration(p, source, ctx, d, kind, declaration_start, false)?;
         semicolon(p, source)?;
         value
-    } else if is_word(p, b"function") || is_word(p, b"class") || is_word(p, b"async") {
+    } else if is_word(p, word::FUNCTION) || is_word(p, word::CLASS) || is_word(p, word::ASYNC) {
         statement_list_item(p, source, ctx, d)?
     } else {
         return fail(p.token.start, Message::Unexpected);
     };
-    export_declared_names(p, declaration, exported, d)?;
+    export_declared_names(p, declaration, d)?;
     Ok(p.ast.add(ast::node(Tag::ExportDeclaration, start, p.previous_end, declaration, 0, 0, 0, 0)))
 }
 
@@ -416,6 +396,12 @@ fn default_function(
     // An anonymous default function, or a generator whose name may follow its `*`: in module code its name is
     // refused or allowed alike in either context, so it is read as an expression and marked a declaration.
     let value = function::function_expression(p, source, ctx, d, is_async, start)?;
+    if let Some(node) = p.ast.get(value) {
+        if node.a != ast::NOTHING {
+            let (name, at) = name_of(p, node.a);
+            bind(p, name, scope::Kind::Lexical, at)?;
+        }
+    }
     if let Some(slot) = p.ast.nodes.get_mut(value) {
         slot.flags = (slot.flags & !ast::FUNCTION_EXPRESSION) | ast::FUNCTION_DECLARATION;
     }
@@ -424,14 +410,13 @@ fn default_function(
 
 /// The names that an exported declaration binds, each recorded as exported.
 fn export_declared_names(
-    p: &Parser,
+    p: &mut Parser,
     declaration: usize,
-    exported: &mut Vec<(Span, usize)>,
     depth: u32,
 ) -> Result<(), SyntaxError> {
     let d = deeper(depth, 0)?;
     let Some(node) = p.ast.get(declaration) else { return Ok(()) };
-    let mut names: Vec<(Span, usize)> = Vec::new();
+    let mut names: Vec<(u32, usize)> = Vec::new();
     match node.tag {
         Tag::VariableDeclaration => {
             let Some(count) = p.ast.count(node.a) else { return Ok(()) };
@@ -451,7 +436,7 @@ fn export_declared_names(
     }
     let mut i = 0;
     while i < names.len() {
-        export_name(p, exported, names[i].0, names[i].1)?;
+        export_name(p, names[i].0, names[i].1)?;
         i += 1;
     }
     Ok(())

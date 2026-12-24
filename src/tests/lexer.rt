@@ -80,6 +80,12 @@ fn span_is(units: &[u16], span: Span, expected: &[u16]) -> bool {
     k == expected.len()
 }
 
+/// Whether a token's name is `expected`.
+#[partial]
+fn name_is(lexer: &Lexer, found: &Token, expected: &str) -> bool {
+    lexer.names.bytes(found.name) == expected.as_bytes()
+}
+
 /// Whether a token's value is the code units `expected`.
 #[partial]
 fn value_is(lexer: &Lexer, found: &Token, expected: &[u16]) -> bool {
@@ -147,11 +153,7 @@ fn numeric_literals() {
     assert!(!only(b"0.5").1.legacy);
     let (lexer, big) = only(b"0x1_0n");
     assert!(big.kind == Kind::BigInt && big.radix == 16);
-    let mut digit_units: Vec<u16> = Vec::new();
-    for &digit in &lexer.digits {
-        digit_units.push(digit as u16);
-    }
-    assert!(span_is(&digit_units, big.value, &[0x31, 0x30]));
+    assert!(name_is(&lexer, &big, "10"));
     assert!(only(b"0n").1.kind == Kind::BigInt);
 }
 
@@ -272,11 +274,11 @@ fn html_like_comments() {
 #[partial]
 fn identifiers() {
     let (lexer, found) = only(b"\\u0061b\\u{63}");
-    assert!(found.kind == Kind::Identifier && found.escaped && value_is(&lexer, &found, &[0x61, 0x62, 0x63]));
+    assert!(found.kind == Kind::Identifier && found.escaped && name_is(&lexer, &found, "abc"));
     let (lexer, plain) = only(b"$_\xc3\xa4\xe2\x80\x8c1");
-    assert!(!plain.escaped && value_is(&lexer, &plain, &[0x24, 0x5f, 0xe4, 0x200c, 0x31]));
+    assert!(!plain.escaped && name_is(&lexer, &plain, "$_\u{e4}\u{200c}1"));
     let (lexer, private) = only(b"#x1");
-    assert!(private.kind == Kind::PrivateName && value_is(&lexer, &private, &[0x78, 0x31]));
+    assert!(private.kind == Kind::PrivateName && name_is(&lexer, &private, "x1"));
     assert!(problem(b"\\u0030") == Problem::InvalidEscape);
     assert!(problem(b"a\\u002d") == Problem::InvalidEscape);
     assert!(problem(b"@") == Problem::UnexpectedCharacter);

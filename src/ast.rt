@@ -3,14 +3,14 @@
 
 //! The syntax tree: a flat arena of nodes, each with a tag, its source span and four fields whose meaning the tag
 //! gives, and an arena of lists of node indices. Node 0 is `Tag::Nothing` and stands for an absent child. A name
-//! or a string value is a span of the lexer's UTF-16 units. A list is the index in `Ast::lists` of its length,
+//! is its number in the lexer's names, and a string value a span of its UTF-16 units. A list is the index in `Ast::lists` of its length,
 //! which its items follow.
 //!
 //! | Tag | a | b | c | d | flags |
 //! |---|---|---|---|---|---|
-//! | Identifier, PrivateName | name start | name end | | | escaped |
+//! | Identifier, PrivateName | name | | | | escaped |
 //! | Number | double bits | | | | |
-//! | BigInt | digits start | digits end | radix | | |
+//! | BigInt | digits, as a name | | radix | | |
 //! | String | value start | value end | | | `STRING_*` |
 //! | Template | quasis list | expressions list | | | |
 //! | TemplateElement | cooked start | cooked end | raw start | raw end | `TEMPLATE_COOKED` |
@@ -25,7 +25,7 @@
 //! | Unary, Update, Binary, Logical, Assign | operand or left | right | | | the `Op` |
 //! | Conditional | test | consequent | alternate | | |
 //! | Call, New | callee | arguments list (for `new A` without arguments, the empty list) | | | `OPTIONAL` |
-//! | Member | object | property name start | property name end | | `OPTIONAL` |
+//! | Member | object | property name | | | `OPTIONAL` |
 //! | ComputedMember | object | property | | | `OPTIONAL` |
 //! | PrivateMember | object | private name node | | | `OPTIONAL` |
 //! | OptionalChain | chain | | | | |

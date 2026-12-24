@@ -37,8 +37,10 @@ lexer-skip_trivia = record {
 
 abbrev pub lexer-identifier {𝓁} : given.lexer-identifier-given {𝓁, _}
 lexer-identifier = record {
-  loop-at = λ now. fits now.source.now now.at;
+  loop-at = λ now. fits now.source.now now.at × (now.from ≤ now.at);
   loop-at-measure = λ now. length now.source - now.at;
+  loop-at-2 = λ now. fits now.source.now now.at;
+  loop-at-2-measure = λ now. length now.source - now.at;
 }
 
 abbrev pub scan-unicode_escape {𝓁} : given.scan-unicode_escape-given {𝓁, _}
@@ -86,36 +88,6 @@ abbrev pub parser-span_is {𝓁} : given.parser-span_is-given {𝓁, _}
 parser-span_is = record {
   loop-at = λ now. ⊤;
   loop-at-measure = λ now. now.span.end - now.at;
-}
-
-abbrev pub parser-outer_declares {𝓁} : given.parser-outer_declares-given {𝓁, _}
-parser-outer_declares = record {
-  loop-i = λ now. ⊤;
-  loop-i-measure = λ now. length now.p.outer_private - now.i;
-}
-
-abbrev pub parser-span_is_units {𝓁} : given.parser-span_is_units-given {𝓁, _}
-parser-span_is_units = record {
-  loop-i = λ now. ⊤;
-  loop-i-measure = λ now. length now.expected - now.i;
-}
-
-abbrev pub parser-same_name {𝓁} : given.parser-same_name-given {𝓁, _}
-parser-same_name = record {
-  loop-l = λ now. ⊤;
-  loop-l-measure = λ now. now.left.end - now.l;
-}
-
-abbrev pub parser-is_reserved {𝓁} : given.parser-is_reserved-given {𝓁, _}
-parser-is_reserved = record {
-  loop-i = λ now. ⊤;
-  loop-i-measure = λ now. 36 - now.i;
-}
-
-abbrev pub parser-is_strict_reserved {𝓁} : given.parser-is_strict_reserved-given {𝓁, _}
-parser-is_strict_reserved = record {
-  loop-i = λ now. ⊤;
-  loop-i-measure = λ now. 9 - now.i;
 }
 
 abbrev pub expression-expression {𝓁} : given.expression-expression-given {𝓁, _}
@@ -228,8 +200,6 @@ function-check_parameters = record {
   loop-i-measure = λ now. now.count - now.i;
   loop-k = λ now. ⊤;
   loop-k-measure = λ now. length now.names - now.k;
-  loop-j = λ now. ⊤;
-  loop-j-measure = λ now. now.k - now.j;
 }
 
 abbrev pub function-formal_parameters {𝓁} : given.function-formal_parameters-given {𝓁, _}
@@ -260,18 +230,10 @@ function-arrow_cover_arguments = record {
   loop-p-measure = λ now. length now.source - now.p.token.start;
 }
 
-abbrev pub function-declare_private {𝓁} : given.function-declare_private-given {𝓁, _}
-function-declare_private = record {
-  loop-i = λ now. now.i ≤ length now.p.old.private_names;
-  loop-i-measure = λ now. now.i;
-}
-
 abbrev pub function-close_private_scope {𝓁} : given.function-close_private_scope-given {𝓁, _}
 function-close_private_scope = record {
   loop-i = λ now. ⊤;
-  loop-i-measure = λ now. length now.p.private_uses - now.i;
-  loop-k = λ now. now.k ≤ length now.p.old.private_names;
-  loop-k-measure = λ now. now.k;
+  loop-i-measure = λ now. length now.uses - now.i;
   loop-p = λ now. ⊤;
   loop-p-measure = λ now. length now.p.private_names;
 }
@@ -304,26 +266,12 @@ abbrev pub module-attributes {𝓁} : given.module-attributes-given {𝓁, _}
 module-attributes = record {
   loop-p = λ now. ⊤;
   loop-p-measure = λ now. length now.source - now.p.token.start;
-  loop-i = λ now. ⊤;
-  loop-i-measure = λ now. length now.keys - now.i;
 }
 
 abbrev pub module-import_declaration {𝓁} : given.module-import_declaration-given {𝓁, _}
 module-import_declaration = record {
   loop-p = λ now. ⊤;
   loop-p-measure = λ now. length now.source - now.p.token.start;
-}
-
-abbrev pub module-export_name {𝓁} : given.module-export_name-given {𝓁, _}
-module-export_name = record {
-  loop-i = λ now. ⊤;
-  loop-i-measure = λ now. length now.exported - now.i;
-}
-
-abbrev pub module-default_name {𝓁} : given.module-default_name-given {𝓁, _}
-module-default_name = record {
-  loop-i = λ now. ⊤;
-  loop-i-measure = λ now. length now.word - now.i;
 }
 
 abbrev pub module-export_declaration {𝓁} : given.module-export_declaration-given {𝓁, _}
@@ -366,8 +314,8 @@ statement-variable_declaration = record {
   loop-kind-measure = λ now. length now.source - now.p.token.start;
 }
 
-abbrev pub statement-block {𝓁} : given.statement-block-given {𝓁, _}
-statement-block = record {
+abbrev pub statement-block_in_scope {𝓁} : given.statement-block_in_scope-given {𝓁, _}
+statement-block_in_scope = record {
   loop-p = λ now. ⊤;
   loop-p-measure = λ now. length now.source - now.p.token.start;
 }
@@ -394,12 +342,8 @@ abbrev pub statement-labelled {𝓁} : given.statement-labelled-given {𝓁, _}
 statement-labelled = record {
   loop-i = λ now. ⊤;
   loop-i-measure = λ now. length now.p.labels - now.i;
-}
-
-abbrev pub statement-labels_nested_iteration {𝓁} : given.statement-labels_nested_iteration-given {𝓁, _}
-statement-labels_nested_iteration = record {
-  loop-steps = λ now. ⊤;
-  loop-steps-measure = λ now. 1000 - now.steps;
+  loop-i-then-is_word = λ now. now.i ≤ length now.p.old.labels;
+  loop-i-then-is_word-measure = λ now. now.i;
 }
 
 abbrev pub statement-switch_statement {𝓁} : given.statement-switch_statement-given {𝓁, _}
@@ -494,7 +438,7 @@ abbrev pub function-formal_parameters-size {𝓁} : given.function-formal_parame
 function-formal_parameters-size p source ctx depth = depth
 
 abbrev pub function-function_body-size {𝓁} : given.function-function_body-size-type {𝓁}
-function-function_body-size p source ctx depth = depth
+function-function_body-size p source ctx depth parameters = depth
 
 abbrev pub function-function_statements-size {𝓁} : given.function-function_statements-size-type {𝓁}
 function-function_statements-size p source ctx depth = depth
@@ -595,4 +539,63 @@ numbers-of_bits = record {
   loop-b = λ now. now.value < 9223372036854775808;
   loop-width = λ now. now.width ≤ 64;
   loop-width-measure = λ now. 64 - now.width;
+}
+
+abbrev pub statement-block_in_scope-size {𝓁} : given.statement-block_in_scope-size-type {𝓁}
+statement-block_in_scope-size p source ctx depth = depth
+
+abbrev pub statement-for_in_scope-size {𝓁} : given.statement-for_in_scope-size-type {𝓁}
+statement-for_in_scope-size p source ctx depth = depth
+
+abbrev pub function-bind_target {𝓁} : given.function-bind_target-given {𝓁, _}
+function-bind_target = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.names - now.i;
+}
+
+abbrev pub function-declare_target {𝓁} : given.function-declare_target-given {𝓁, _}
+function-declare_target = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.names - now.i;
+}
+
+abbrev pub function-bind_parameters {𝓁} : given.function-bind_parameters-given {𝓁, _}
+function-bind_parameters = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub names-impl-Names-number {𝓁} : given.names-impl-Names-number-given {𝓁, _}
+names-impl-Names-number = record {
+  loop-step = λ now. ⊤;
+  loop-step-measure = λ now. 8 - now.step;
+}
+
+abbrev pub names-impl-Names-grow {𝓁} : given.names-impl-Names-grow-given {𝓁, _}
+names-impl-Names-grow = record {
+  loop-index = λ now. ⊤;
+  loop-index-measure = λ now. length now.self.hashes - now.index;
+  loop-step = λ now. ⊤;
+  loop-step-measure = λ now. 8 - now.step;
+}
+
+-- A binding of the same name around another comes before it.
+abbrev pub scope-impl-Scopes-declare_var {𝓁} : given.scope-impl-Scopes-declare_var-given {𝓁, _}
+scope-impl-Scopes-declare_var = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. now.place;
+}
+
+abbrev pub scope-impl-Scopes-close {𝓁} : given.scope-impl-Scopes-close-given {𝓁, _}
+scope-impl-Scopes-close = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. length now.self.bindings;
+  loop-is_function = λ now. ⊤;
+  loop-is_function-measure = λ now. length now.self.replaced;
+}
+
+abbrev pub text-utf8_of {𝓁} : given.text-utf8_of-given {𝓁, _}
+text-utf8_of = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. now.span.end - now.at;
 }

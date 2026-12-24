@@ -426,7 +426,7 @@ fn section_14_3_3_a_binding_pattern_holds_names_under_defaults_too() {
         SyntaxErrorKind::InvalidTarget,
     );
     // It is the first error of the source, whatever follows it.
-    for (source, at) in [("([a.b] = 1) => )", 2), ("([[a.b] = 1]) => )", 3), ("let [[a.b] = 1] = )", 6), ("var {x: [(a)] = 1} = )", 9)] {
+    for (source, at) in [("([a.b] = 1) => )", 2), ("([[a.b] = 1]) => )", 3), ("let [[a.b] = 1] = )", 6), ("let [[a.b = 2] = 1] = )", 6), ("var {x: [(a)] = 1} = )", 9)] {
         let error = parse(source.as_bytes(), script(), &[]).err().unwrap();
         assert!(error.kind == SyntaxErrorKind::InvalidTarget && error.at == at);
     }

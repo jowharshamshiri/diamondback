@@ -1,0 +1,13 @@
+-- Copyright 2026 The diamondback contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the contracts say, and what the functions may do beside giving their results.
+
+pub mod Allows
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use List, length, ◌≤◌
+
+-- A place in a source of at most 2^30 bytes: at its end at the most.
+abbrev pub fits : List ℕ → ℕ → Type 0
+fits source at = (length source ≤ 1073741824) × (at ≤ length source)

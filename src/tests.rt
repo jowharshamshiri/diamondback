@@ -1,0 +1,49 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+mod lexer;
+mod parser;
+
+use crate::{is_identifier_part, is_identifier_start, is_white_space};
+
+#[test]
+#[partial]
+fn section_12_7_names_of_ascii() {
+    for c in ['a', 'z', 'A', 'Z', '$', '_'] {
+        assert!(is_identifier_start(c) && is_identifier_part(c));
+    }
+    for c in ['0', '9'] {
+        assert!(!is_identifier_start(c) && is_identifier_part(c));
+    }
+    for c in ['\0', ' ', '#', '-', '@', '[', '`', '{', '\\', '\x7f'] {
+        assert!(!is_identifier_start(c) && !is_identifier_part(c));
+    }
+}
+
+#[test]
+#[partial]
+fn section_12_7_names_by_unicode_17() {
+    // Two letters, one of the first plane and one of the last that has any; a letter that Unicode 17 added.
+    for c in ['\u{aa}', '\u{e9}', '\u{4e00}', '\u{3134a}', '\u{10940}'] {
+        assert!(is_identifier_start(c) && is_identifier_part(c));
+    }
+    // A combining accent, a digit, a mark that Unicode 17 added, and the joiners go on a name and start none.
+    for c in ['\u{300}', '\u{660}', '\u{10efa}', '\u{200c}', '\u{200d}'] {
+        assert!(!is_identifier_start(c) && is_identifier_part(c));
+    }
+    for c in ['\u{80}', '\u{d7}', '\u{2028}', '\u{1f40d}', '\u{e000}', '\u{10ffff}'] {
+        assert!(!is_identifier_start(c) && !is_identifier_part(c));
+    }
+}
+
+#[test]
+#[partial]
+fn section_12_2_white_space() {
+    for c in ['\t', '\x0b', '\x0c', ' ', '\u{a0}', '\u{1680}', '\u{2000}', '\u{200a}', '\u{202f}', '\u{3000}', '\u{feff}'] {
+        assert!(is_white_space(c));
+    }
+    // Line terminators are a class of their own; U+0085, U+180E and U+200B are spaces elsewhere.
+    for c in ['\n', '\r', '\u{2028}', '\u{2029}', '\u{85}', '\u{180e}', '\u{200b}', 'a', '\u{10ffff}'] {
+        assert!(!is_white_space(c));
+    }
+}

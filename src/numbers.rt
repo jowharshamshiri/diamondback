@@ -1,0 +1,83 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The double nearest a numeric literal's value, ties to even (ECMA-262, section 12.9.3).
+
+/// The value of a decimal literal without its separators, or None if `text` is none.
+pub(crate) fn decimal(text: &[u8]) -> Option<f64> {
+    match std::str::from_utf8(text) {
+        Ok(text) => text.parse::<f64>().ok(),
+        Err(_) => None,
+    }
+}
+
+/// The value of a hexadecimal digit.
+pub(crate) fn digit(b: u8) -> Option<u8>
+    ensures { (v : ℕ) → result ≡ Some v → (v < 16) × (1 ≤ b) }
+{
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// The bits of +Infinity.
+const INFINITY: u64 = 0x7ff0_0000_0000_0000;
+
+/// The bits of the double nearest the integer that `digits` write, each worth `bits` bits: 1, 3 or 4.
+pub(crate) fn of_bits(digits: &[u8], bits: u32) -> u64
+    requires { (1 ≤ bits) × (bits ≤ 4) }
+{
+    let radix: u64 = if bits == 4 { 16 } else if bits == 3 { 8 } else { 2 };
+    // The first 60 bits or more, which are at least seven more than a double keeps. The last of them also stands for any bit
+    // that is not 0 after them, so that the one rounding below goes the right way.
+    let mut value: u64 = 0;
+    let mut dropped: u64 = 0;
+    for &b in digits {
+        let d = match digit(b) {
+            Some(d) => d as u64,
+            None => 0,
+        };
+        if value < 0x0800_0000_0000_0000 {
+            value = value * radix + d;
+        } else {
+            dropped = dropped.saturating_add(1);
+            if d != 0 {
+                value = value | 1;
+            }
+        }
+    }
+    if value == 0 {
+        return 0;
+    }
+    // Beyond 1023 bits after the first 60 there is no double.
+    if dropped > 1023 {
+        return INFINITY;
+    }
+    let mut width: u64 = 0;
+    while width < 64 && value >> width != 0 {
+        width += 1;
+    }
+    // The 53 bits that a double keeps, the first of them 1.
+    let mut kept = value;
+    if width <= 53 {
+        kept = value << (53 - width);
+    } else {
+        let cut = width - 53;
+        kept = value >> cut;
+        let below = value - (kept << cut);
+        let half = 1 << (cut - 1);
+        if below > half || (below == half && kept % 2 == 1) {
+            kept += 1;
+        }
+    }
+    // The first bit adds one to the exponent, which stands above the other 52, and so does rounding up to 2^53.
+    let exponent = 1021 + width + dropped * bits as u64;
+    if exponent > 2045 {
+        return INFINITY;
+    }
+    // Below 2^64: the exponent is at most 2045, and what is kept at most 2^53.
+    (exponent << 52).wrapping_add(kept)
+}

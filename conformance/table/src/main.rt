@@ -1,0 +1,81 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Prints src/table.rt, made from two files of the Unicode Character Database that fetch.sh puts in the folder named by the
+//! argument: ID_Start and ID_Continue of DerivedCoreProperties.txt, and the category Zs of UnicodeData.txt.
+
+#![dialect(Rust)]
+
+const LAST: usize = 0x10ffff;
+const ID_START: u8 = 1;
+const ID_CONTINUE: u8 = 2;
+const SPACE_SEPARATOR: u8 = 4;
+
+fn number(text: &str) -> usize {
+    usize::from_str_radix(text.trim(), 16).expect("a code point")
+}
+
+fn rows(name: &str, kind: &str, values: &[String], per_line: usize) {
+    println!("\npub const {name}: [{kind}; RANGES] = [");
+    for line in values.chunks(per_line) {
+        println!("    {},", line.join(", "));
+    }
+    println!("];");
+}
+
+fn main() {
+    let folder = std::env::args().nth(1).expect("usage: table FOLDER");
+    let derived = std::fs::read_to_string(format!("{folder}/DerivedCoreProperties.txt")).expect("DerivedCoreProperties.txt");
+    let data = std::fs::read_to_string(format!("{folder}/UnicodeData.txt")).expect("UnicodeData.txt");
+    let mut classes: Vec<u8> = vec![0; LAST + 1];
+    let (mut starters, mut parts, mut spaces) = (0, 0, 0);
+    for line in derived.lines() {
+        let fields: Vec<&str> = line.split('#').next().unwrap().split(';').collect();
+        if fields.len() != 2 {
+            continue;
+        }
+        let bit = match fields[1].trim() {
+            "ID_Start" => ID_START,
+            "ID_Continue" => ID_CONTINUE,
+            _ => continue,
+        };
+        let ends: Vec<&str> = fields[0].trim().split("..").collect();
+        let (first, last) = (number(ends[0]), number(ends[ends.len() - 1]));
+        for code in first..last + 1 {
+            assert!(classes[code] & bit == 0, "{code:x} is there twice");
+            classes[code] |= bit;
+            if bit == ID_START { starters += 1 } else { parts += 1 }
+        }
+    }
+    for line in data.lines() {
+        let fields: Vec<&str> = line.split(';').collect();
+        if fields[2] == "Zs" {
+            assert!(!fields[1].ends_with(", First>"), "a range of spaces");
+            classes[number(fields[0])] |= SPACE_SEPARATOR;
+            spaces += 1;
+        }
+    }
+    assert!(starters > 0 && parts > starters && spaces > 0, "a property without characters");
+    let (mut starts, mut values) = (Vec::new(), Vec::new());
+    for code in 0..LAST + 1 {
+        if code == 0 || classes[code] != classes[code - 1] {
+            starts.push(format!("0x{code:x}"));
+            values.push(classes[code].to_string());
+        }
+    }
+    println!("// Copyright 2026 The diamondback contributors");
+    println!("// SPDX-License-Identifier: Apache-2.0 AND Unicode-3.0");
+    println!();
+    println!("//! The classes of characters that identifiers and white space need, from the Unicode Character Database 17.0.0. NOTICE");
+    println!("//! has its licence. conformance/table/ makes this file: do not edit it.");
+    println!("//!");
+    println!("//! Range `i` goes from `STARTS[i]` to just before the next, and `CLASSES[i]` holds its bits.");
+    println!();
+    println!("pub const ID_START: u8 = {ID_START};");
+    println!("pub const ID_CONTINUE: u8 = {ID_CONTINUE};");
+    println!("pub const SPACE_SEPARATOR: u8 = {SPACE_SEPARATOR};");
+    println!();
+    println!("pub const RANGES: usize = {};", starts.len());
+    rows("STARTS", "u32", &starts, 12);
+    rows("CLASSES", "u8", &values, 40);
+}

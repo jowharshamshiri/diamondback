@@ -1,0 +1,59 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The classes of characters that ECMA-262's lexical grammar names (sections 12.2, 12.3 and 12.7), by Unicode 17.0.0.
+
+use crate::table::{CLASSES, ID_CONTINUE, ID_START, RANGES, SPACE_SEPARATOR, STARTS};
+
+/// The bits of `table` for `code`: those of the last range that starts at or before it.
+fn class_of(code: u32) -> u8 {
+    let starts = &STARTS;
+    let mut low = 0;
+    let mut high = RANGES;
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        if starts[middle] <= code {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    CLASSES[low]
+}
+
+/// Whether an identifier can start with `c`: `$`, `_`, or a character with Unicode's property ID_Start.
+pub fn is_identifier_start(c: char) -> bool {
+    match c {
+        'a'..='z' | 'A'..='Z' | '$' | '_' => true,
+        '\0'..='\x7f' => false,
+        _ => class_of(c as u32) & ID_START != 0,
+    }
+}
+
+/// Whether an identifier can go on with `c`: `$`, a character with Unicode's property ID_Continue (`_` is one), or one of the
+/// two joiners U+200C and U+200D.
+pub fn is_identifier_part(c: char) -> bool {
+    match c {
+        'a'..='z' | 'A'..='Z' | '0'..='9' | '$' | '_' | '\u{200c}' | '\u{200d}' => true,
+        '\0'..='\x7f' => false,
+        _ => class_of(c as u32) & ID_CONTINUE != 0,
+    }
+}
+
+/// Whether `c` is white space between tokens: a tab, a vertical tab, a form feed, U+FEFF, or one of Unicode's space separators. The
+/// four line terminators are none.
+pub fn is_white_space(c: char) -> bool {
+    match c {
+        '\t' | '\x0b' | '\x0c' | ' ' | '\u{feff}' => true,
+        '\0'..='\x7f' => false,
+        _ => class_of(c as u32) & SPACE_SEPARATOR != 0,
+    }
+}
+
+/// Whether `c` ends a line: a line feed, a carriage return, U+2028 or U+2029.
+pub fn is_line_terminator(c: char) -> bool {
+    match c {
+        '\n' | '\r' | '\u{2028}' | '\u{2029}' => true,
+        _ => false,
+    }
+}

@@ -1,0 +1,25 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! JavaScript read into a syntax tree.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod ast;
+mod characters;
+mod expression;
+mod function;
+mod lexer;
+mod module;
+mod numbers;
+mod parser;
+mod scan;
+mod statement;
+mod table;
+mod text;
+
+pub use characters::{is_identifier_part, is_identifier_start, is_white_space};
+
+#[cfg(test)]
+mod tests;

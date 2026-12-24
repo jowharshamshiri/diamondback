@@ -30,7 +30,9 @@ pub struct Walk<'t> {
 }
 
 impl<'t> Walk<'t> {
-    pub(crate) fn new(top: Node<'t>) -> Walk<'t> {
+    pub(crate) fn new(top: Node<'t>) -> Walk<'t>
+        ensures ends { result.left < specs.endless }
+    {
         let mut stack: Vec<(usize, bool)> = Vec::new();
         stack.push((top.index, false));
         Walk { top, stack, left: top.tree.len().saturating_mul(2) }

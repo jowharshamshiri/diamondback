@@ -1,7 +1,7 @@
 // Copyright 2026 The diamondback contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The js_lexer crate's tests: punctuators by longest match, each form of numeric literal and the ones refused,
+//! The lexer: punctuators by longest match, each form of numeric literal and the ones refused,
 //! string and template escapes, regular expression literals, line terminators in trivia, HTML-like comments in a
 //! script and not in a module, hashbangs, and identifiers with escapes.
 
@@ -304,4 +304,11 @@ fn the_largest_numbers_in_hexadecimal() {
         source.push(b'0');
         assert!(only(&source).1.number == 0x7ff0_0000_0000_0000);
     }
+    // One and a half times 2^1024, whose bits below the first would else make it no number at all.
+    let mut source: Vec<u8> = Vec::new();
+    source.extend_from_slice(b"0x18");
+    while source.len() < 259 {
+        source.push(b'0');
+    }
+    assert!(only(&source).1.number == 0x7ff0_0000_0000_0000);
 }

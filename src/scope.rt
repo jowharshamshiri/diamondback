@@ -6,6 +6,7 @@
 //!
 //! What a name means now is found by its number, in one step for each open scope that binds it.
 
+use crate::work::Work;
 use std::vec::Vec;
 
 /// What a name is bound as.
@@ -65,6 +66,7 @@ pub(crate) struct Scopes {
     /// How many functions, and how many `var`s, have been met.
     functions: usize,
     order: usize,
+    pub(crate) work: Work,
 }
 
 impl Scopes {
@@ -77,6 +79,7 @@ impl Scopes {
             replaced: Vec::new(),
             functions: 0,
             order: 0,
+            work: Work::new(),
         }
     }
 
@@ -118,6 +121,7 @@ impl Scopes {
         let is_function = self.is_function();
         let Some(scope) = self.scopes.pop() else { return };
         while self.bindings.len() > scope.bindings {
+            self.work.count();
             if let Some(binding) = self.bindings.pop() {
                 if let Some(slot) = self.innermost.get_mut(binding.name as usize) {
                     *slot = binding.around;
@@ -200,6 +204,7 @@ impl Scopes {
         let Some(&scope) = self.scopes.last() else { return true };
         let mut place = self.innermost(name);
         while let Some(binding) = self.binding(place) {
+            self.work.count();
             if binding.scope < scope.function {
                 break;
             }

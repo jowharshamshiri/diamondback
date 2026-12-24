@@ -1,7 +1,7 @@
 // Copyright 2026 The diamondback contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The js_parser crate's tests: sources that parse, and early errors that refuse others.
+//! The parser: sources that parse, and early errors that refuse others.
 
 use crate::error::SyntaxErrorKind;
 use crate::parser::{Goals, parse};
@@ -328,4 +328,64 @@ fn an_async_arrow_refuses_await_in_a_nested_arrows_parameters_and_a_comma_after_
     assert!(accepts(b"async(a = () => { var await; }) => {}; async(a = () => await) => {}; (await => 1);", script()));
     assert!(refuses(b"(async (...a,) => {});", script()) == Some(SyntaxErrorKind::InvalidRest));
     assert!(accepts(b"var async = f => f; async(...[1],); async(...[1]);", script()));
+}
+
+#[test]
+#[partial]
+fn section_13_2_only_an_arrow_makes_parameters_of_parentheses() {
+    for source in ["();", "(a,);", "(...a);", "f(());", "1 + ()", "(a, ...b)\n", "() + a => b", "()\n=> a"] {
+        assert!(refuses(source.as_bytes(), script()).is_some());
+    }
+    for source in ["() => a", "(a,) => a", "(...a) => a", "f(() => a, (b,) => b)", "async () => a", "async(a,)"] {
+        assert!(accepts(source.as_bytes(), script()));
+    }
+}
+
+#[test]
+#[partial]
+fn section_16_2_3_only_a_declaration_is_exported() {
+    for source in ["export async (a);", "export async\nfunction f() {}", "export async => a;", "export a;", "export (a);"] {
+        assert!(refuses(source.as_bytes(), module()) == Some(SyntaxErrorKind::UnexpectedToken));
+    }
+    assert!(accepts(b"export async function f() {}", module()));
+}
+
+#[test]
+#[partial]
+fn section_15_3_an_arrow_in_async_code_binds_no_await() {
+    for source in ["async function f() { await => 1; }", "async function f() { (await) => 1; }", "async function f() { ([await]) => 1; }"] {
+        assert!(refuses(source.as_bytes(), script()).is_some());
+    }
+    assert!(accepts(b"await => 1; async function f() { function g() { await => 1; } }", script()));
+}
+
+#[test]
+#[partial]
+fn section_15_8_a_declaration_s_name_belongs_to_the_code_around_it() {
+    assert!(accepts(b"async function await() { 'use strict'; }", script()));
+    assert!(accepts(b"async function* await() { 'use strict'; }", script()));
+    for source in ["(async function await() {})", "function yield() { 'use strict'; }", "function eval() { 'use strict'; }"] {
+        assert!(refuses(source.as_bytes(), script()).is_some());
+    }
+}
+
+#[test]
+#[partial]
+fn section_12_10_let_before_a_reserved_word_is_a_name() {
+    for source in ["let\nthis", "let\nvar a;", "let\ntry {} finally {}", "let\nin b", "let instanceof b"] {
+        assert!(accepts(source.as_bytes(), script()));
+    }
+    for source in ["let this", "let\nlet a;", "let var", "'use strict'; let\nthis", "async function f() { let\nawait 0 }"] {
+        assert!(refuses(source.as_bytes(), script()).is_some());
+    }
+}
+
+#[test]
+#[partial]
+fn section_15_9_parameters_of_an_async_arrow_name_no_await() {
+    for source in ["async (a = {await}) => 1", "async (a = {await, b}, c) => 1", "async ({await}) => 1", "async (a = await) => 1"] {
+        assert!(refuses(source.as_bytes(), script()) == Some(SyntaxErrorKind::YieldOrAwait));
+    }
+    assert!(accepts(b"async({await}); async(await); async (a) => { ({b: 1}) }", script()));
+    assert!(accepts(b"async (a = function (await, b = await) {}) => 1; async (a = {b(await) {}}) => 1", script()));
 }

@@ -1,7 +1,22 @@
 // Copyright 2026 The diamondback contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! JavaScript read into a syntax tree.
+//! JavaScript (ECMA-262, 17th edition, 2026) read into a syntax tree: scripts, modules and functions made at run time.
+//!
+//! `parse_script` and `parse_module` give a `Tree`. `Tree::root` is its first `Node`; `Node::kind` says what a node is and
+//! what it is made of, and `Node::walk` goes through all below it. `Options` has the settings.
+//!
+//! Every function ends, does not panic and does nothing beside giving its result but allocate, for every input. That is proved.
+//! That the tree is the one that the standard means is tested, and no proof says it.
+//!
+//! | Module | What it holds |
+//! |---|---|
+//! | `characters`, `table` | the classes of characters |
+//! | `text`, `numbers`, `scan`, `lexer` | encodings, literals, tokens |
+//! | `names`, `scope` | the names of a source, and which declarations clash |
+//! | `parser`, `expression`, `statement`, `function`, `module` | the grammar, and its early errors |
+//! | `ast`, `tree`, `walk` | the tree as it is held, as it is read, and going through it |
+//! | `options`, `error` | what is read and how, and why a source is refused |
 
 #![targets("x86_64-linux")]
 #![total]
@@ -24,6 +39,7 @@ mod table;
 mod text;
 mod tree;
 mod walk;
+mod work;
 
 pub use characters::{is_identifier_part, is_identifier_start, is_white_space};
 pub use error::{SyntaxError, SyntaxErrorKind};

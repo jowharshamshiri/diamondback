@@ -3,6 +3,7 @@
 
 mod declarations;
 mod lexer;
+mod nesting;
 mod parser;
 mod tree;
 

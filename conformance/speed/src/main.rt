@@ -1,0 +1,24 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads the script named first as often as the second argument says, and prints each time taken.
+
+#![dialect(Rust)]
+
+use std::time::Instant;
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().collect();
+    assert!(arguments.len() == 3, "usage: speed FILE COUNT");
+    let source = std::fs::read(&arguments[1]).expect("a file");
+    let count: u32 = arguments[2].parse().expect("a count");
+    for _ in 0..count {
+        let begin = Instant::now();
+        let read = diamondback::parse_script(&source);
+        let took = begin.elapsed().as_micros();
+        match read {
+            Ok(tree) => println!("{took} us, {} nodes", tree.len()),
+            Err(error) => println!("{took} us, refused: {error}"),
+        }
+    }
+}

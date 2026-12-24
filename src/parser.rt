@@ -28,7 +28,7 @@ use crate::{function, module, statement, text};
 use crate::lexer::{Goal, Kind, Lexer, Punct, Span, Token};
 use std::vec::Vec;
 
-/// The most steps of the grammar that may nest: a level of parentheses takes eight, and a level of blocks three.
+/// The most steps of the grammar that may nest: a level of parentheses takes eight, and a level of blocks four.
 pub const MAX_DEPTH: u32 = 3000;
 
 pub(crate) fn fail<T>(at: usize, kind: SyntaxErrorKind) -> Result<T, SyntaxError> {

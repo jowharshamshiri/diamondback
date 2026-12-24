@@ -197,7 +197,9 @@ pub(crate) fn assignment(p: &mut Parser, source: &[u8], ctx: Context, depth: u32
         p.first_yield_or_await = inner_yield;
         // The right side's own `await` names count as well, as a cover's parameters may still hold them.
         p.first_await_word = inner_await_word;
-        let right = assignment(p, source, ctx, d, false)?;
+        // A step more than its one call: this is the largest frame of the parser, and a chain of assignments would else take
+        // half as much stack again as any other nesting.
+        let right = assignment(p, source, ctx, deeper(d, start)?, false)?;
         p.first_yield_or_await = minimum(outer_yield, p.first_yield_or_await);
         p.first_cover_initializer = outer_cover;
         p.first_await_word = minimum(outer_await_word, p.first_await_word);
@@ -333,7 +335,7 @@ fn binary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32, minimum: u32)
     loop {
         let before = p.token.start;
         let Some((op, precedence)) = binary_operator(p, ctx) else { return Ok(left) };
-        if precedence <= minimum && !(op == Op::Exponent && minimum == 12) {
+        if precedence <= minimum {
             return Ok(left);
         }
         if op == Op::Exponent && (tag_of(p, left) == Tag::Unary || tag_of(p, left) == Tag::Await) {
@@ -1135,6 +1137,7 @@ fn parenthesized(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Res
     with_in.in_operator = true;
     if is_punct(&p.token, Punct::RightParen) {
         advance(p, source)?;
+        require_arrow(p)?;
         let list = p.ast.add_list(&[]);
         let empty = p.ast.add(ast::node(Tag::Sequence, start, p.previous_end, list, 0, 0, 0, 0));
         return Ok(p.ast.add(ast::node(Tag::Parenthesized, start, p.previous_end, empty, 0, 0, 0, ARROW_ONLY)));
@@ -1167,6 +1170,9 @@ fn parenthesized(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Res
         progressed(p, source, before)?;
     }
     expect(p, source, Punct::RightParen)?;
+    if arrow_only {
+        require_arrow(p)?;
+    }
     let inner = if items.len() == 1 && !arrow_only {
         items[0]
     } else {
@@ -1175,6 +1181,11 @@ fn parenthesized(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Res
     };
     let flags = if arrow_only { ARROW_ONLY } else { 0 };
     Ok(p.ast.add(ast::node(Tag::Parenthesized, start, p.previous_end, inner, 0, 0, 0, flags)))
+}
+
+/// Refuses what only an arrow function's parameters may be, `()`, `(a,)` or `(...a)`, unless its arrow follows.
+fn require_arrow(p: &Parser) -> Result<(), SyntaxError> {
+    if is_punct(&p.token, Punct::Arrow) { Ok(()) } else { fail(p.token.start, SyntaxErrorKind::UnexpectedToken) }
 }
 
 /// The target of a rest element in a cover: a name, an array or an object literal.
@@ -1274,15 +1285,6 @@ pub(crate) fn property_name(p: &mut Parser, source: &[u8], ctx: Context, depth: 
             Ok((key, true))
         }
         _ => fail(token.start, SyntaxErrorKind::UnexpectedToken),
-    }
-}
-
-/// Whether the current token may begin a property name.
-fn begins_property_name(p: &Parser) -> bool {
-    match p.token.kind {
-        Kind::Identifier | Kind::String | Kind::Number | Kind::BigInt | Kind::Punct(Punct::LeftBracket) => true,
-        Kind::PrivateName => true,
-        _ => false,
     }
 }
 
@@ -1415,6 +1417,10 @@ fn object_property(
         return fail(key_token.start, SyntaxErrorKind::UnexpectedToken);
     }
     check_identifier(&key_token, ctx, false)?;
+    // A shorthand named `await` counts as the cover's other `await` names do (§15.9.1).
+    if key_token.name == word::AWAIT && p.first_await_word == NONE {
+        p.first_await_word = key_token.start;
+    }
     let value = identifier_node(p, &key_token);
     if is_punct(&p.token, Punct::Assign) {
         if p.first_cover_initializer == NONE {

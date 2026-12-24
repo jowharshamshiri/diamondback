@@ -1,0 +1,85 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Nests each construct as deep as MAX_DEPTH lets it, and far deeper, and reads both on a thread with a small stack.
+//!
+//!     nesting [KIB [NAME]]
+//!
+//! KIB is the thread's stack, 2048 if not given; NAME is one construct. A stack that is too small ends the program.
+
+#![dialect(Rust)]
+
+use diamondback::{SyntaxErrorKind, parse_module};
+
+/// What stands before, in the middle and after, and what it is called.
+const CONSTRUCTS: [(&str, &str, &str, &str); 33] = [
+    ("parentheses", "(", "x", ")"),
+    ("array", "[", "x", "]"),
+    ("pattern", "[", "x", "] = y"),
+    ("object", "({a: ", "x", "})"),
+    ("computed", "({[", "x", "]: 1})"),
+    ("unary", "- ", "x", ""),
+    ("power", "a ** ", "x", ""),
+    ("conditional", "a ? b : ", "x", ""),
+    ("assignment", "a = ", "x", ""),
+    ("arrow", "a => ", "x", ""),
+    ("cover", "(a = ", "x", ") => 1"),
+    ("async-cover", "async(", "x", ")"),
+    ("function", "function f() {", "x", "}"),
+    ("function-expression", "(function () {", "x", "})"),
+    ("parameter", "function f(a = ", "x", ") {}"),
+    ("method", "({a() {", "x", "}})"),
+    ("class", "class A { a() {", "x", "} }"),
+    ("field", "(class { a = ", "x", "; })"),
+    ("static-block", "class A { static {", "x", "} }"),
+    ("block", "{", "x", "}"),
+    ("if", "if (a) ", "x", ""),
+    ("else", "if (a); else ", "x", ""),
+    ("for", "for (;;) ", "x", ""),
+    ("while", "while (a) ", "x", ""),
+    ("try", "try {", "x", "} finally {}"),
+    ("switch", "switch (a) { case 1: ", "x", "}"),
+    ("template", "`${", "x", "}`"),
+    ("call", "f(", "x", ")"),
+    ("index", "a[", "x", "]"),
+    ("optional", "a?.[", "x", "]"),
+    ("new", "new ", "x", ""),
+    ("new-call", "new f(", "x", ")"),
+    ("import", "import(", "x", ")"),
+];
+
+fn nested(construct: (&str, &str, &str, &str), levels: usize) -> String {
+    let (_, before, middle, after) = construct;
+    format!("{}{middle}{}", before.repeat(levels), after.repeat(levels))
+}
+
+/// How deep `construct` may nest, by trying.
+fn deepest(construct: (&str, &str, &str, &str)) -> usize {
+    let (mut low, mut high) = (1, 20_000);
+    while high - low > 1 {
+        let middle = (low + high) / 2;
+        if parse_module(nested(construct, middle).as_bytes()).is_ok() { low = middle } else { high = middle }
+    }
+    low
+}
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().collect();
+    let kib: usize = arguments.get(1).map_or(2048, |it| it.parse().expect("a number of KiB"));
+    let only = arguments.get(2).cloned();
+    let work = move || {
+        for construct in CONSTRUCTS {
+            if only.as_ref().map_or(false, |it| it != construct.0) {
+                continue;
+            }
+            let levels = deepest(construct);
+            assert!(levels > 1, "{} does not nest", construct.0);
+            let refused = parse_module(nested(construct, 100_000).as_bytes());
+            assert!(refused.err().expect("too deep").kind() == SyntaxErrorKind::TooDeep, "{} is refused otherwise", construct.0);
+            println!("{:20} {levels:5} levels", construct.0);
+        }
+    };
+    let thread = std::thread::Builder::new().stack_size(kib * 1024).spawn(work).expect("a thread");
+    thread.join().expect("no panic");
+    println!("all of them fit in {kib} KiB");
+}

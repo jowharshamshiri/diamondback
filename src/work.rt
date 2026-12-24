@@ -1,0 +1,19 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A count of steps, by which the tests bound the work on many names, whatever the machine.
+
+#[derive(Clone, Copy)]
+pub(crate) struct Work {
+    pub(crate) steps: usize,
+}
+
+impl Work {
+    pub(crate) fn new() -> Work {
+        Work { steps: 0 }
+    }
+
+    pub(crate) fn count(&mut self) {
+        self.steps = self.steps.saturating_add(1);
+    }
+}

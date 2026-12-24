@@ -1,0 +1,94 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Each construct nested as deep as MAX_DEPTH lets it, and far deeper, on a thread with the stack that the README names.
+
+use crate::{SyntaxErrorKind, parse_module};
+use std::string::String;
+
+const STACK: usize = 2 * 1024 * 1024;
+
+/// What stands before, in the middle and after, and what it is called.
+const CONSTRUCTS: [(&str, &str, &str, &str); 33] = [
+    ("parentheses", "(", "x", ")"),
+    ("array", "[", "x", "]"),
+    ("pattern", "[", "x", "] = y"),
+    ("object", "({a: ", "x", "})"),
+    ("computed", "({[", "x", "]: 1})"),
+    ("unary", "- ", "x", ""),
+    ("power", "a ** ", "x", ""),
+    ("conditional", "a ? b : ", "x", ""),
+    ("assignment", "a = ", "x", ""),
+    ("arrow", "a => ", "x", ""),
+    ("cover", "(a = ", "x", ") => 1"),
+    ("async-cover", "async(", "x", ")"),
+    ("function", "function f() {", "x", "}"),
+    ("function-expression", "(function () {", "x", "})"),
+    ("parameter", "function f(a = ", "x", ") {}"),
+    ("method", "({a() {", "x", "}})"),
+    ("class", "class A { a() {", "x", "} }"),
+    ("field", "(class { a = ", "x", "; })"),
+    ("static-block", "class A { static {", "x", "} }"),
+    ("block", "{", "x", "}"),
+    ("if", "if (a) ", "x", ""),
+    ("else", "if (a); else ", "x", ""),
+    ("for", "for (;;) ", "x", ""),
+    ("while", "while (a) ", "x", ""),
+    ("try", "try {", "x", "} finally {}"),
+    ("switch", "switch (a) { case 1: ", "x", "}"),
+    ("template", "`${", "x", "}`"),
+    ("call", "f(", "x", ")"),
+    ("index", "a[", "x", "]"),
+    ("optional", "a?.[", "x", "]"),
+    ("new", "new ", "x", ""),
+    ("new-call", "new f(", "x", ")"),
+    ("import", "import(", "x", ")"),
+];
+
+/// Whether `construct` nested `levels` deep is read, or else refused as too deep.
+#[partial]
+fn is_read(construct: (&str, &str, &str, &str), levels: usize) -> bool {
+    let (_, before, middle, after) = construct;
+    let mut source = String::new();
+    for _ in 0..levels {
+        source.push_str(before);
+    }
+    source.push_str(middle);
+    for _ in 0..levels {
+        source.push_str(after);
+    }
+    match parse_module(source.as_bytes()) {
+        Ok(_) => true,
+        Err(error) => {
+            assert!(error.kind() == SyntaxErrorKind::TooDeep);
+            false
+        }
+    }
+}
+
+#[partial]
+fn nest_all() {
+    for construct in CONSTRUCTS {
+        let mut low = 1;
+        let mut high = 20_000;
+        assert!(is_read(construct, low) && !is_read(construct, high));
+        while high.saturating_sub(low) > 1 {
+            let middle = low + (high.saturating_sub(low)) / 2;
+            if is_read(construct, middle) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        // Each is read at 100 levels, and at the deepest one found here.
+        assert!(low >= 100 && is_read(construct, low));
+    }
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn the_deepest_nesting_fits_a_stack_of_two_mebibytes() {
+    let thread = std::thread::Builder::new().stack_size(STACK).spawn(nest_all).unwrap();
+    thread.join();
+}

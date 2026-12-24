@@ -4,7 +4,7 @@
 //! The tree as a caller sees it: each kind of node, the order of a walk, places, tokens, and what the options change.
 
 use crate::{
-    AssignOp, FunctionKind, FunctionRole, Imported, Kind, Node, Options, PropertyKind, Step, SyntaxErrorKind,
+    AssignOp, FunctionKind, FunctionRole, Imported, Kind, Node, Options, PropertyKind, Step, SyntaxError, SyntaxErrorKind,
     TokenKind, Tree, parse_module, parse_script, position,
 };
 use std::string::String;
@@ -136,7 +136,7 @@ fn label(node: Node<'_>, source: &str) -> String {
         }),
         Kind::ExportNames { from, .. } => format!("ExportNames{}", flag(from.is_some(), "from")),
         Kind::ExportBinding { .. } => String::from("binding"),
-        Kind::ExportAll { .. } => String::from("ExportAll"),
+        Kind::ExportAll { name, .. } => format!("ExportAll{}", flag(name.is_some(), "named")),
         Kind::ExportDefault(_) => String::from("ExportDefault"),
         Kind::ExportDeclaration(_) => String::from("ExportDeclaration"),
         Kind::Attribute { .. } => String::from("Attribute"),
@@ -320,7 +320,7 @@ fn section_16_2_modules() {
         &[
             ("import a, * as b from 'c'; import 'd' with {type: 'json'};", "Import(binding default(a), binding *(b), 'c'), Import('d', Attribute(type, 'json'))"),
             ("import {a, b as c, 'd' as e} from 'f'", "Import(binding(a), binding(b, c), binding('d', e), 'f')"),
-            ("let a, b; export {a, b as 'c'}; export {d} from 'e'; export * from 'f'; export * as g from 'h';", "Let(Declarator(a), Declarator(b)), ExportNames(binding(a), binding(b, 'c')), ExportNames from(binding(d), 'e'), ExportAll('f'), ExportAll(g, 'h')"),
+            ("let a, b; export {a, b as 'c'}; export {d} from 'e'; export * from 'f'; export * as g from 'h';", "Let(Declarator(a), Declarator(b)), ExportNames(binding(a), binding(b, 'c')), ExportNames from(binding(d), 'e'), ExportAll('f'), ExportAll named(g, 'h')"),
             ("export default function () {} export const a = await import.meta;", "ExportDefault(Declaration strict), ExportDeclaration(Const(Declarator(a, Await(import.meta))))"),
         ],
         true,
@@ -352,7 +352,7 @@ fn a_source_is_utf_8_unless_surrogates_are_allowed() {
 #[test]
 #[partial]
 fn tokens_and_comments() {
-    let source = "#!x\n/a/g /* b */ + `c${d}e` // f\nasync in g; h.#i";
+    let source = "#!x\n/a/g /* b */ + `c${d}e` // f\nasync /* j */ in g; h /* k */.#i";
     let options = Options::new().keep_tokens().private_names(&["i"]);
     let tree = options.parse_script(source.as_bytes()).unwrap();
     let expected = [
@@ -377,7 +377,7 @@ fn tokens_and_comments() {
     for comment in tree.comments() {
         comments.push((source.get(comment.start()..comment.end()).unwrap(), comment.is_block()));
     }
-    assert!(comments.as_slice() == [("#!x", false), ("/* b */", true), ("// f", false)]);
+    assert!(comments.as_slice() == [("#!x", false), ("/* b */", true), ("// f", false), ("/* j */", true), ("/* k */", true)]);
     let without = Options::new().private_names(&["i"]).parse_script(source.as_bytes()).unwrap();
     assert!(without.tokens().is_empty() && without.comments().is_empty());
 }
@@ -418,7 +418,7 @@ fn section_20_2_1_1_1_functions_made_at_run_time() {
     assert!(role == FunctionRole::Expression && name.is_none() && parameters.len() == 2 && is_async && is_generator);
     // A comment may be open to the end of its line, but neither text may reach into the other.
     assert!(options.parse_function(FunctionKind::Normal, b"a // b", b"return a // c").is_ok());
-    for (parameters, body) in [("a) { }, function (", ""), ("/*", "*/"), ("", "} function b() {"), ("a = `", "`"), ("a", "let a")] {
+    for (parameters, body) in [("a) { }, function (", ""), ("/*", "*/"), ("/*", "*/) {"), ("a = function () {", "}) {"), ("", "} function b() {"), ("a = `", "`"), ("a", "let a")] {
         assert!(options.parse_function(FunctionKind::Normal, parameters.as_bytes(), body.as_bytes()).is_err());
     }
 }
@@ -441,4 +441,48 @@ fn errors_say_what_and_where() {
     let error = parse_script(b"let a;\nlet a;").err().unwrap();
     assert!(error.to_string() == "a name declared twice at byte 11");
     assert!(parse_script(b"a +").err().unwrap().offset() == 3);
+}
+
+#[test]
+#[partial]
+fn the_root_has_the_place_of_the_whole_source() {
+    for source in ["", "  // a\n", " a; "] {
+        let tree = parse_script(source.as_bytes()).unwrap();
+        assert!(tree.root().start() == 0 && tree.root().end() == source.len());
+        check_places(&tree, source);
+        assert!(parse_module(source.as_bytes()).unwrap().root().end() == source.len());
+    }
+}
+
+#[test]
+#[partial]
+fn the_limit_can_be_lowered_and_not_raised() {
+    assert!(Options::new().max_depth(40).parse_script(b"((a))").is_ok());
+    assert!(Options::new().max_depth(40).parse_script(b"((((((a))))))").err().unwrap().kind() == SyntaxErrorKind::TooDeep);
+    let deep = format!("{}a{}", "(".repeat(1000), ")".repeat(1000));
+    assert!(Options::new().max_depth(u32::MAX).parse_script(deep.as_bytes()).err().unwrap().kind() == SyntaxErrorKind::TooDeep);
+}
+
+/// The README's example.
+fn functions(source: &[u8]) -> Result<Vec<String>, SyntaxError> {
+    let tree = parse_script(source)?;
+    let mut names: Vec<String> = Vec::new();
+    for step in tree.root().walk() {
+        if let Step::Enter(node) = step {
+            if let Kind::Function { name: Some(name), .. } = node.kind() {
+                if let Kind::Identifier(name) = name.kind() {
+                    names.push(String::from(name));
+                }
+            }
+        }
+    }
+    Ok(names)
+}
+
+#[test]
+#[partial]
+fn the_example_of_the_readme() {
+    let names = functions(b"function a() { return function b() {} }").unwrap();
+    assert!(names.len() == 2 && names[0].as_str() == "a" && names[1].as_str() == "b");
+    assert!(functions(b"let a; let a").err().unwrap().to_string() == "a name declared twice at byte 11");
 }

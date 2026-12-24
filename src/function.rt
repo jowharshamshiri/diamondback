@@ -163,6 +163,7 @@ fn check_parameters(
     let mut k = 0;
     while k < names.len() {
         let (name, at) = names[k];
+        p.lexer.names.work.count();
         if ctx.strict {
             if name == word::EVAL || name == word::ARGUMENTS {
                 return fail(at, SyntaxErrorKind::StrictEvalOrArguments);
@@ -252,7 +253,8 @@ fn function_statements(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) 
 }
 
 /// The parameters and body of a function of `flags`, read in `ctx` (already the function's own context), and the
-/// Function node. `name` is the name node or Nothing; `name_token` is checked again if the body is strict.
+/// Function node. `name` is the name node or Nothing; `name_token` is checked again if the body is strict, in the context
+/// that binds it.
 fn function_rest(
     p: &mut Parser,
     source: &[u8],
@@ -260,13 +262,16 @@ fn function_rest(
     depth: u32,
     flags: u32,
     name: usize,
-    name_token: Option<Token>,
+    name_token: Option<(Token, Context)>,
     start: usize,
 ) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
+    // The parameters' yield and await are their own, as the body's are.
     let outer_yield = p.first_yield_or_await;
+    let outer_await_word = p.first_await_word;
     let parameters = formal_parameters(p, source, ctx, d)?;
     p.first_yield_or_await = outer_yield;
+    p.first_await_word = outer_await_word;
     if flags & ast::FUNCTION_GETTER != 0 && p.ast.count(parameters) != Some(0) {
         return fail(start, SyntaxErrorKind::UnexpectedToken);
     }
@@ -289,8 +294,10 @@ fn function_rest(
     let unique = flags & (ast::FUNCTION_ARROW | ast::FUNCTION_METHOD) != 0;
     let simple = check_parameters(p, parameters, final_ctx, unique, uses_strict, start, d)?;
     if uses_strict {
-        if let Some(token) = name_token {
-            check_identifier(&token, final_ctx, true)?;
+        if let Some((token, name_ctx)) = name_token {
+            let mut name_ctx = name_ctx;
+            name_ctx.strict = true;
+            check_identifier(&token, name_ctx, true)?;
         }
     }
     let mut all = flags;
@@ -345,7 +352,7 @@ pub(crate) fn function_declaration(
         flags = flags | ast::FUNCTION_GENERATOR;
     }
     let inner = function_context(ctx, flags);
-    function_rest(p, source, inner, d, flags, name, Some(token), start)
+    function_rest(p, source, inner, d, flags, name, Some((token, ctx)), start)
 }
 
 /// A function expression: its optional name is bound in its own scope, so it is checked in its own context.
@@ -379,7 +386,7 @@ pub(crate) fn function_expression(
         check_identifier(&token, name_ctx, true)?;
         advance(p, source)?;
         name = identifier_node(p, &token);
-        name_token = Some(token);
+        name_token = Some((token, name_ctx));
     }
     function_rest(p, source, inner, d, flags, name, name_token, start)
 }
@@ -461,9 +468,10 @@ pub(crate) fn arrow_from_identifier(
     let flags = if is_async { ast::FUNCTION_ARROW | ast::FUNCTION_ASYNC } else { ast::FUNCTION_ARROW };
     let parameter_ctx = function_context(ctx, flags);
     let mut binding_ctx = parameter_ctx;
-    // An arrow's parameters stand where the arrow does: `yield` and a static block's `await` keep their rules.
+    // An arrow's parameters stand where the arrow does: `yield` and `await` keep their rules.
     binding_ctx.yield_expression = ctx.yield_expression;
     binding_ctx.static_block = ctx.static_block;
+    binding_ctx.await_expression = binding_ctx.await_expression || ctx.await_expression;
     check_identifier(name, binding_ctx, true)?;
     // A plain arrow's parameter named `await` stands in any async arrow's parameters around it (§15.9.1).
     if !is_async && name.name == word::AWAIT
@@ -497,6 +505,7 @@ pub(crate) fn arrow_from_cover(
     let mut binding_ctx = function_context(ctx, flags);
     binding_ctx.yield_expression = ctx.yield_expression;
     binding_ctx.static_block = ctx.static_block;
+    binding_ctx.await_expression = binding_ctx.await_expression || ctx.await_expression;
     let mut items: Vec<usize> = Vec::new();
     if is_async {
         let Some(count) = p.ast.count(node.b) else { return fail(start, SyntaxErrorKind::UnexpectedToken) };
@@ -633,6 +642,7 @@ fn close_private_scope(p: &mut Parser) -> Result<(), SyntaxError> {
     while i < uses.len() {
         let mut using = uses[i];
         i += 1;
+        p.lexer.names.work.count();
         if using.class_depth < depth {
             kept.push(using);
             continue;

@@ -17,7 +17,6 @@ use std::vec::Vec;
 /// A Script: its directive prologue, then statements and declarations up to the end.
 pub(crate) fn script_body(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
-    let start = p.token.start;
     let (mut items, strict, _) = directive_prologue(p, source, ctx, d)?;
     let mut body_ctx = ctx;
     body_ctx.strict = strict;
@@ -28,7 +27,7 @@ pub(crate) fn script_body(p: &mut Parser, source: &[u8], ctx: Context, depth: u3
     }
     let list = p.ast.add_list(&items);
     let flags = if strict { ast::FUNCTION_STRICT } else { 0 };
-    Ok(p.ast.add(ast::node(Tag::Script, start, p.previous_end, list, 0, 0, 0, flags)))
+    Ok(p.ast.add(ast::node(Tag::Script, 0, source.len(), list, 0, 0, 0, flags)))
 }
 
 /// A directive prologue (§11.2.1): the string literal statements that begin a body. Returns them, whether the
@@ -84,9 +83,8 @@ fn begins_lexical(p: &mut Parser, source: &[u8]) -> Result<bool, SyntaxError> {
         return Ok(false);
     }
     let next = peek(p, source)?;
-    // `let in o` and `let instanceof C` are expressions, with `let` a name.
-    let names_binding = next.kind == Kind::Identifier && !token_is_word(&next, word::IN)
-        && !token_is_word(&next, word::INSTANCEOF);
+    // Before a reserved word `let` is a name itself: `let in o`, or `let` and, on the next line, `this`.
+    let names_binding = next.kind == Kind::Identifier && !crate::parser::is_reserved(next.name);
     Ok(is_punct(&next, Punct::LeftBracket) || is_punct(&next, Punct::LeftBrace) || names_binding)
 }
 
@@ -799,9 +797,4 @@ fn try_statement(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Res
         return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
     }
     Ok(p.ast.add(ast::node(Tag::Try, start, p.previous_end, protected, parameter, handler, finalizer, 0)))
-}
-
-/// The identifier token `token` as a name node, for callers outside this module.
-pub(crate) fn name_node(p: &mut Parser, token: &Token) -> usize {
-    identifier_node(p, token)
 }

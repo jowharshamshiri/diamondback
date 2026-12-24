@@ -1,0 +1,12 @@
+# Copyright 2026 The diamondback contributors
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "nesting",
+    deps = [
+        "@diamondback//:diamondback",
+        "@rattle//library/std",
+    ],
+)

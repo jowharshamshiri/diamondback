@@ -102,6 +102,8 @@ pub struct Nodes<'t> {
     list: usize,
     at: usize,
     left: usize,
+    /// With this a loop over the nodes is known to end, wherever the list comes from.
+    ghost is_counted: { left < specs.endless },
 }
 
 impl<'t> Nodes<'t> {
@@ -511,7 +513,9 @@ impl<'t> Node<'t> {
     }
 
     /// This node and all below it, in the order of the source.
-    pub fn walk(self) -> Walk<'t> {
+    pub fn walk(self) -> Walk<'t>
+        ensures ends { result.left < specs.endless }
+    {
         Walk::new(self)
     }
 

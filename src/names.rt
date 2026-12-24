@@ -3,6 +3,7 @@
 
 //! The names of a source, each a number: equal names have equal numbers, so that comparing two takes one step.
 
+use crate::work::Work;
 use std::collections::BTreeMap;
 use std::vec::Vec;
 
@@ -103,6 +104,8 @@ pub(crate) struct Names {
     places: Vec<u32>,
     /// The names that found no free place.
     others: BTreeMap<Vec<u8>, u32>,
+    /// The steps taken to find names, and those of the parser's loops over names.
+    pub(crate) work: Work,
 }
 
 fn hash(name: &[u8]) -> u64 {
@@ -116,7 +119,14 @@ fn hash(name: &[u8]) -> u64 {
 impl Names {
     pub(crate) fn new() -> Names {
         let mut names =
-            Names { bytes: Vec::new(), ends: Vec::new(), hashes: Vec::new(), places: Vec::new(), others: BTreeMap::new() };
+            Names {
+                bytes: Vec::new(),
+                ends: Vec::new(),
+                hashes: Vec::new(),
+                places: Vec::new(),
+                others: BTreeMap::new(),
+                work: Work::new(),
+            };
         names.places.resize(256, 0);
         for name in word::ALL {
             names.number(name.as_bytes());
@@ -148,6 +158,7 @@ impl Names {
         let mut free = None;
         let mut step = 0;
         while step < PROBES {
+            self.work.count();
             let place = (hash as usize & self.places.len().saturating_sub(1)).wrapping_add(step);
             let place = if place >= self.places.len() { place - self.places.len() } else { place };
             match self.places.get(place) {
@@ -207,6 +218,7 @@ impl Names {
             let mut placed = false;
             let mut step = 0;
             while step < PROBES && !placed {
+                self.work.count();
                 let place = first.wrapping_add(step);
                 let place = if place >= length { place.wrapping_sub(length) } else { place };
                 if let Some(slot) = places.get_mut(place) {

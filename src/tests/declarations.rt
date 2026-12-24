@@ -6,6 +6,7 @@
 use crate::error::SyntaxErrorKind;
 use crate::names::{Names, word};
 use crate::parser::{Goals, parse};
+use crate::scope::{Kind, Scopes};
 use std::vec::Vec;
 
 const SCRIPT: Goals =
@@ -160,4 +161,67 @@ fn equal_names_are_one_number_in_a_table_that_grows() {
         assert!(names.number(i.to_string().as_bytes()) == number);
         assert!(names.bytes(number) == i.to_string().as_bytes());
     }
+}
+
+/// The names `a0`, `a1` and so on, with `before` and `after` around each.
+#[partial]
+fn many(count: usize, before: &str, after: &str) -> String {
+    let mut out = String::new();
+    for i in 0..count {
+        out.push_str(before);
+        out.push('a');
+        out.push_str(&i.to_string());
+        out.push_str(after);
+    }
+    out
+}
+
+#[test]
+#[partial]
+fn forty_thousand_names_take_steps_in_proportion() {
+    const COUNT: usize = 40_000;
+    for source in [
+        format!("'use strict'; function f({}) {{}}", many(COUNT, "", ",")),
+        format!("([{}]) => 1", many(COUNT, "", ",")),
+        format!("class A {{ {} }}", many(COUNT, "#", ";")),
+        format!("class A {{ {} a() {{ {} }} }}", many(COUNT, "#", ";"), many(COUNT, "this.#", ";")),
+        format!("let {}b;", many(COUNT, "", ",")),
+        format!("var {}b;", many(COUNT, "", ",")),
+    ] {
+        let tree = parse(source.as_bytes(), SCRIPT, &[]).ok().unwrap();
+        // Each name is read three times at most, and looked for in two places on average.
+        assert!(tree.names.work.steps < 12 * COUNT);
+    }
+    let source = format!("let {}b; export {{{}}};", many(COUNT, "", ","), many(COUNT, "", ","));
+    assert!(parse(source.as_bytes(), MODULE, &[]).ok().unwrap().names.work.steps < 24 * COUNT);
+}
+
+#[test]
+#[partial]
+fn scopes_take_steps_in_proportion() {
+    let mut scopes = Scopes::new();
+    scopes.open(true);
+    for name in 0..40_000 {
+        assert!(scopes.bind(name, Kind::Lexical));
+        scopes.open(false);
+        assert!(scopes.bind(name, Kind::Catch));
+        assert!(!scopes.declare_var(name));
+        assert!(scopes.declare_var(name | 0x10000));
+        scopes.close();
+    }
+    scopes.close();
+    assert!(scopes.work.steps <= 4 * 40_000);
+}
+
+#[test]
+#[partial]
+fn names_that_meet_in_the_table_stay_apart() {
+    // Of enough names, many find all their places taken.
+    let mut names = Names::new();
+    let before = names.work.steps;
+    for i in 0..100_000 {
+        let number = names.number(i.to_string().as_bytes());
+        assert!(names.number(i.to_string().as_bytes()) == number);
+    }
+    assert!(names.len() == word::COUNT + 100_000 && names.work.steps > before);
 }

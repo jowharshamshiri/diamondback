@@ -19,7 +19,6 @@ use std::vec::Vec;
 /// and its top level may `await`.
 pub(crate) fn module_body(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
-    let start = p.token.start;
     let mut items: Vec<usize> = Vec::new();
     while p.token.kind != Kind::End {
         let before = p.token.start;
@@ -40,7 +39,7 @@ pub(crate) fn module_body(p: &mut Parser, source: &[u8], ctx: Context, depth: u3
         progressed(p, source, before)?;
     }
     let list = p.ast.add_list(&items);
-    Ok(p.ast.add(ast::node(Tag::Module, start, p.previous_end, list, 0, 0, 0, ast::FUNCTION_STRICT)))
+    Ok(p.ast.add(ast::node(Tag::Module, 0, source.len(), list, 0, 0, 0, ast::FUNCTION_STRICT)))
 }
 
 /// Whether the UTF-16 units of `span` hold no lone surrogate (IsStringWellFormedUnicode).
@@ -351,7 +350,13 @@ fn export_declaration(
         };
         return Ok(p.ast.add(ast::node(Tag::ExportDefault, start, p.previous_end, value, 0, 0, 0, 0)));
     }
-    // `export` and a declaration: its bound names are exported.
+    // `export` and a declaration: its bound names are exported. `async` begins one only before `function`.
+    let is_async_function = if is_word(p, word::ASYNC) {
+        let next = peek(p, source)?;
+        token_is_word(&next, word::FUNCTION) && !next.newline_before
+    } else {
+        false
+    };
     let declaration = if is_word(p, word::VAR) {
         let declaration_start = p.token.start;
         advance(p, source)?;
@@ -365,7 +370,7 @@ fn export_declaration(
         let value = variable_declaration(p, source, ctx, d, kind, declaration_start, false)?;
         semicolon(p, source)?;
         value
-    } else if is_word(p, word::FUNCTION) || is_word(p, word::CLASS) || is_word(p, word::ASYNC) {
+    } else if is_word(p, word::FUNCTION) || is_word(p, word::CLASS) || is_async_function {
         statement_list_item(p, source, ctx, d)?
     } else {
         return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);

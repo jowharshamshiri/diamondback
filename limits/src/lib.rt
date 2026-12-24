@@ -1,10 +1,114 @@
 // Copyright 2026 The diamondback contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A crate that proves of itself that it does nothing but allocate (`specs/Allows.antt`), and calls all of diamondback. Its proof
-//! fails if diamondback does not say the same of its own functions.
+//! A crate that proves of itself that it ends and does nothing but allocate (`specs/Allows.antt`), and calls all of
+//! diamondback. Its proof fails if diamondback does not say the same of its own functions.
 
 #![targets("x86_64-linux")]
 #![total]
 
-// <A function or more that call every public function of diamondback.>
+use diamondback::{
+    FunctionKind, Kind, MAX_DEPTH, MAX_SOURCE, Node, Options, Step, SyntaxError, Tree, is_identifier_part,
+    is_identifier_start, is_white_space, parse_module, parse_script, position,
+};
+use std::string::String;
+use std::vec::Vec;
+
+/// The names of the functions that a script declares, anywhere in it: the README's example.
+pub fn functions(source: &[u8]) -> Result<Vec<String>, SyntaxError> {
+    let tree = parse_script(source)?;
+    let mut names: Vec<String> = Vec::new();
+    for step in tree.root().walk() {
+        if let Step::Enter(node) = step {
+            if let Kind::Function { name: Some(name), .. } = node.kind() {
+                if let Kind::Identifier(name) = name.kind() {
+                    names.push(String::from(name));
+                }
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// Reads by every setting.
+pub fn settings(source: &[u8]) -> Result<Tree, SyntaxError> {
+    let options = Options::new()
+        .max_depth(MAX_DEPTH / 2)
+        .allow_surrogates()
+        .keep_tokens()
+        .strict()
+        .allow_new_target()
+        .allow_super_property()
+        .allow_super_call()
+        .forbid_arguments()
+        .private_names(&["a", "b"]);
+    if source.len() < MAX_SOURCE { options.parse_script(source) } else { options.parse_module(source) }
+}
+
+/// The length of a function's source, and how many nodes it has.
+pub fn function(parameters: &[u8], body: &[u8]) -> Result<(usize, usize), SyntaxError> {
+    let function = Options::new().parse_function(FunctionKind::Normal, parameters, body)?;
+    let nodes = function.tree().len();
+    let length = function.source().len();
+    let (source, tree) = function.into_parts();
+    Ok(if source.len() == length && tree.len() == nodes { (length, nodes) } else { (0, 0) })
+}
+
+/// The places that a tree, its tokens and its comments name.
+pub fn places(tree: &Tree) -> Vec<(usize, usize)> {
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    for token in tree.tokens() {
+        if token.kind() != diamondback::TokenKind::Punctuator {
+            found.push((token.start(), token.end()));
+        }
+    }
+    for comment in tree.comments() {
+        if comment.is_block() {
+            found.push((comment.start(), comment.end()));
+        }
+    }
+    for index in 0..tree.len() {
+        if let Some(node) = tree.node(index) {
+            if node.index() == index {
+                found.push((node.start(), node.end()));
+            }
+        }
+    }
+    found
+}
+
+/// The statements of a module or a script, the last first.
+pub fn statements<'t>(tree: &'t Tree) -> Vec<Node<'t>> {
+    let mut found: Vec<Node<'t>> = Vec::new();
+    let body = match tree.root().kind() {
+        Kind::Script { body, .. } => body,
+        Kind::Module { body } => body,
+        _ => return found,
+    };
+    if body.is_empty() {
+        return found;
+    }
+    if let Some(last) = body.get(body.len().saturating_sub(1)) {
+        found.push(last);
+    }
+    for node in body {
+        found.push(node);
+    }
+    found
+}
+
+/// Where a module is wrong: the line, the column, and whether its kind is that of a second look.
+pub fn place(source: &[u8]) -> Option<(usize, usize, bool)> {
+    match parse_module(source) {
+        Ok(_) => None,
+        Err(error) => {
+            let found = position(source, error.offset());
+            let again = parse_module(source).err().map(|it| it.kind());
+            Some((found.line(), found.column(), again == Some(error.kind())))
+        }
+    }
+}
+
+pub fn characters(c: char) -> bool {
+    is_identifier_start(c) || is_identifier_part(c) || is_white_space(c)
+}

@@ -4,6 +4,8 @@
 -- What the contracts say, and what the functions may do beside giving their results.
 
 pub mod Allows
+pub mod Iterators
+pub from Iterators use *
 
 from Prim.Native.Nat use ℕ
 from RattleGenerated.Prelude use List, length, ◌≤◌

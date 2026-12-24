@@ -8,20 +8,33 @@
 
 mod ast;
 mod characters;
+mod error;
 mod expression;
 mod function;
 mod lexer;
 mod module;
 mod names;
 mod numbers;
+mod options;
 mod parser;
 mod scan;
 mod scope;
 mod statement;
 mod table;
 mod text;
+mod tree;
+mod walk;
 
 pub use characters::{is_identifier_part, is_identifier_start, is_white_space};
+pub use error::{SyntaxError, SyntaxErrorKind};
+pub use lexer::{Comment, MAX_SOURCE};
+pub use options::{Function, FunctionKind, Options, Position, parse_module, parse_script, position};
+pub use parser::{Lexeme as Token, MAX_DEPTH, TokenKind};
+pub use tree::{
+    AssignOp, BinaryOp, DeclarationKind, FunctionRole, Imported, Kind, LogicalOp, MemberKind, Node, Nodes, PropertyKind,
+    Span, Tree, UnaryOp, UpdateOp,
+};
+pub use walk::{Step, Walk};
 
 #[cfg(test)]
 mod tests;

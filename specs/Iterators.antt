@@ -1,0 +1,33 @@
+-- Copyright 2026 The diamondback contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- That the iterators over nodes and over a walk's steps end: each item that they give leaves fewer.
+
+pub from Rattle.core.specs.Traits.Iterator use Lifted
+pub from Rattle.core.specs.Traits.Iterator.Ending use endless
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Traits.Iterator.Ending use Remaining
+from Rattle.diamondback.types use tree-Node, tree-Nodes, walk-Step, walk-Walk
+from RattleGenerated.Prelude use List, None, Option, Some, ℕ, ⊤, ◌<◌
+
+abbrev pub Leaves_fewer : {A : Type 0} → (before : ℕ) → Option A → (after : ℕ) → Type 0
+Leaves_fewer _ None _ = ⊤
+Leaves_fewer before (Some _) after = after < before
+
+abbrev pub Gives_node : tree-Nodes → Option tree-Node → tree-Nodes → Type 0
+Gives_node before it after = Leaves_fewer before.left it after.left
+
+abbrev pub nodes_left {ℓ} : Remaining (Lifted {ℓ} Gives_node)
+nodes_left = record {
+  at_most = λ it. it.left;
+  shrinks = λ before x after step _. let it = step.lower in grind auto;
+}
+
+abbrev pub Gives_step : walk-Walk → Option walk-Step → walk-Walk → Type 0
+Gives_step before it after = Leaves_fewer before.left it after.left
+
+abbrev pub steps_left {ℓ} : Remaining (Lifted {ℓ} Gives_step)
+steps_left = record {
+  at_most = λ it. it.left;
+  shrinks = λ before x after step _. let it = step.lower in grind auto;
+}

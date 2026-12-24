@@ -6,7 +6,8 @@
 //! assignment, `yield` and arrow functions, with the cover grammars that turn literals into patterns.
 
 use crate::ast::{self, Op, Tag};
-use crate::parser::{Context, Message, NONE, Parser, SyntaxError, advance, check_identifier, continue_template, deeper, eat, expect, fail, identifier_node, is_punct, is_word, peek, progressed, relex_regexp, span_is, token_is_word};
+use crate::error::{SyntaxError, SyntaxErrorKind};
+use crate::parser::{Context, NONE, Parser, advance, check_identifier, continue_template, deeper, eat, expect, fail, identifier_node, is_punct, is_word, peek, progressed, relex_regexp, span_is, token_is_word};
 use crate::function;
 use crate::lexer::{Kind, Punct, Span, Token};
 use crate::names::word;
@@ -48,7 +49,7 @@ pub(crate) fn for_head(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) 
     }
     // A sequence is no assignment target: its initializers are errors now.
     if cover != NONE {
-        return fail(cover, Message::Initializer);
+        return fail(cover, SyntaxErrorKind::InvalidInitializer);
     }
     let mut items: Vec<usize> = Vec::new();
     items.push(first);
@@ -131,6 +132,7 @@ pub(crate) fn assignment(p: &mut Parser, source: &[u8], ctx: Context, depth: u32
             let saved_at = p.lexer.at;
             let saved_token = p.token;
             let saved_previous = p.previous_end;
+            let saved_tokens = p.tokens.len();
             advance(p, source)?;
             let name = p.token;
             let after = peek(p, source)?;
@@ -142,6 +144,7 @@ pub(crate) fn assignment(p: &mut Parser, source: &[u8], ctx: Context, depth: u32
             p.lexer.at = saved_at;
             p.token = saved_token;
             p.previous_end = saved_previous;
+            p.tokens.truncate(saved_tokens);
         }
     }
     let outer_yield = p.first_yield_or_await;
@@ -155,19 +158,19 @@ pub(crate) fn assignment(p: &mut Parser, source: &[u8], ctx: Context, depth: u32
     let inner_cover = p.first_cover_initializer;
     let inner_await_word = p.first_await_word;
     if is_punct(&p.token, Punct::Arrow) {
-        let Some(node) = p.ast.get(left) else { return fail(start, Message::Unexpected) };
+        let Some(node) = p.ast.get(left) else { return fail(start, SyntaxErrorKind::UnexpectedToken) };
         let is_cover = node.start == start && node.end == p.previous_end
             && (node.tag == Tag::Parenthesized || (node.tag == Tag::Call && node.flags & ARROW_COVER != 0));
         if !is_cover || p.token.newline_before {
-            return fail(p.token.start, Message::Unexpected);
+            return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
         }
         if inner_yield != NONE {
-            return fail(inner_yield, Message::YieldOrAwait);
+            return fail(inner_yield, SyntaxErrorKind::YieldOrAwait);
         }
         let is_async = node.tag == Tag::Call;
         if is_async && inner_await_word != NONE {
             // An async arrow's parameters are read with [+Await]: `await` names nothing there.
-            return fail(inner_await_word, Message::YieldOrAwait);
+            return fail(inner_await_word, SyntaxErrorKind::YieldOrAwait);
         }
         p.first_yield_or_await = outer_yield;
         p.first_cover_initializer = outer_cover;
@@ -182,12 +185,12 @@ pub(crate) fn assignment(p: &mut Parser, source: &[u8], ctx: Context, depth: u32
         } else if op == Op::And || op == Op::Or || op == Op::Coalesce {
             require_simple_target(p, left, ctx)?;
             if inner_cover != NONE {
-                return fail(inner_cover, Message::Initializer);
+                return fail(inner_cover, SyntaxErrorKind::InvalidInitializer);
             }
         } else {
             require_assignable(p, left, ctx)?;
             if inner_cover != NONE {
-                return fail(inner_cover, Message::Initializer);
+                return fail(inner_cover, SyntaxErrorKind::InvalidInitializer);
             }
         }
         advance(p, source)?;
@@ -198,11 +201,11 @@ pub(crate) fn assignment(p: &mut Parser, source: &[u8], ctx: Context, depth: u32
         p.first_yield_or_await = minimum(outer_yield, p.first_yield_or_await);
         p.first_cover_initializer = outer_cover;
         p.first_await_word = minimum(outer_await_word, p.first_await_word);
-        return Ok(p.ast.add(ast::node(Tag::Assign, start, p.previous_end, left, right, 0, 0, op as u32)));
+        return Ok(p.ast.add(ast::operation(Tag::Assign, start, p.previous_end, left, right, op)));
     }
     if inner_cover != NONE && !cover {
         // An initializer in an object literal is valid only once the literal becomes a pattern.
-        return fail(inner_cover, Message::Initializer);
+        return fail(inner_cover, SyntaxErrorKind::InvalidInitializer);
     }
     p.first_yield_or_await = minimum(outer_yield, inner_yield);
     p.first_cover_initializer = minimum(outer_cover, if cover { inner_cover } else { NONE });
@@ -226,7 +229,7 @@ fn yield_expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> 
     let d = deeper(depth, p.token.start)?;
     let start = p.token.start;
     if ctx.in_parameters {
-        return fail(start, Message::YieldOrAwait);
+        return fail(start, SyntaxErrorKind::YieldOrAwait);
     }
     note_yield_or_await(p, start);
     advance(p, source)?;
@@ -303,10 +306,10 @@ fn tag_of(p: &Parser, index: usize) -> Tag {
     }
 }
 
-fn op_of(p: &Parser, index: usize) -> u32 {
+fn op_of(p: &Parser, index: usize) -> Op {
     match p.ast.get(index) {
-        Some(node) => node.flags,
-        None => 0,
+        Some(node) => node.op,
+        None => Op::Assign,
     }
 }
 
@@ -319,7 +322,7 @@ fn binary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32, minimum: u32)
         // `#x in o` (§13.10): a private name stands only before `in`.
         let name = private_name_reference(p, source)?;
         if !is_word(p, word::IN) || !ctx.in_operator || minimum >= 8 {
-            return fail(start, Message::Unexpected);
+            return fail(start, SyntaxErrorKind::UnexpectedToken);
         }
         advance(p, source)?;
         let right = binary(p, source, ctx, d, 8)?;
@@ -335,7 +338,7 @@ fn binary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32, minimum: u32)
         }
         if op == Op::Exponent && (tag_of(p, left) == Tag::Unary || tag_of(p, left) == Tag::Await) {
             // ExponentiationExpression: the base is an UpdateExpression, so a unary one needs parentheses.
-            return fail(p.token.start, Message::Mixing);
+            return fail(p.token.start, SyntaxErrorKind::MixedOperators);
         }
         advance(p, source)?;
         let right_minimum = if op == Op::Exponent { 11 } else { precedence };
@@ -344,18 +347,18 @@ fn binary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32, minimum: u32)
         if is_logical {
             let left_logical = tag_of(p, left) == Tag::Logical;
             let right_logical = tag_of(p, right) == Tag::Logical;
-            let coalesce = Op::Coalesce as u32;
+            let coalesce = Op::Coalesce;
             let mixes = if op == Op::Coalesce {
                 (left_logical && op_of(p, left) != coalesce) || (right_logical && op_of(p, right) != coalesce)
             } else {
                 (left_logical && op_of(p, left) == coalesce) || (right_logical && op_of(p, right) == coalesce)
             };
             if mixes {
-                return fail(start, Message::Mixing);
+                return fail(start, SyntaxErrorKind::MixedOperators);
             }
         }
         let tag = if is_logical { Tag::Logical } else { Tag::Binary };
-        left = p.ast.add(ast::node(tag, start, p.previous_end, left, right, 0, 0, op as u32));
+        left = p.ast.add(ast::operation(tag, start, p.previous_end, left, right, op));
         progressed(p, source, before)?;
     }
 }
@@ -385,16 +388,16 @@ fn unary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usiz
         advance(p, source)?;
         let operand = unary(p, source, ctx, d)?;
         if op == Op::Delete && ctx.strict && is_identifier_reference(p, operand) {
-            return fail(start, Message::StrictDelete);
+            return fail(start, SyntaxErrorKind::StrictDelete);
         }
         if op == Op::Delete && is_private_reference(p, operand) {
-            return fail(start, Message::Unexpected);
+            return fail(start, SyntaxErrorKind::UnexpectedToken);
         }
-        return Ok(p.ast.add(ast::node(Tag::Unary, start, p.previous_end, operand, 0, 0, 0, op as u32)));
+        return Ok(p.ast.add(ast::operation(Tag::Unary, start, p.previous_end, operand, 0, op)));
     }
     if is_word(p, word::AWAIT) && (ctx.await_expression || ctx.static_block) {
         if ctx.static_block || ctx.in_parameters {
-            return fail(start, Message::YieldOrAwait);
+            return fail(start, SyntaxErrorKind::YieldOrAwait);
         }
         note_yield_or_await(p, start);
         advance(p, source)?;
@@ -464,14 +467,14 @@ fn update(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usi
         advance(p, source)?;
         let operand = unary(p, source, ctx, d)?;
         require_assignable(p, operand, ctx)?;
-        return Ok(p.ast.add(ast::node(Tag::Update, start, p.previous_end, operand, 0, 0, 0, op as u32)));
+        return Ok(p.ast.add(ast::operation(Tag::Update, start, p.previous_end, operand, 0, op)));
     }
     let operand = left_hand_side(p, source, ctx, d)?;
     if (is_punct(&p.token, Punct::PlusPlus) || is_punct(&p.token, Punct::MinusMinus)) && !p.token.newline_before {
         let op = if is_punct(&p.token, Punct::PlusPlus) { Op::PostIncrement } else { Op::PostDecrement };
         require_assignable(p, operand, ctx)?;
         advance(p, source)?;
-        return Ok(p.ast.add(ast::node(Tag::Update, start, p.previous_end, operand, 0, 0, 0, op as u32)));
+        return Ok(p.ast.add(ast::operation(Tag::Update, start, p.previous_end, operand, 0, op)));
     }
     Ok(operand)
 }
@@ -482,26 +485,26 @@ pub(crate) fn require_simple_target(p: &Parser, index: usize, ctx: Context) -> R
     let mut at = index;
     let mut steps: u32 = 0;
     while steps < 10_000 {
-        let Some(node) = p.ast.get(at) else { return fail(0, Message::InvalidTarget) };
+        let Some(node) = p.ast.get(at) else { return fail(0, SyntaxErrorKind::InvalidTarget) };
         match node.tag {
             Tag::Identifier => {
                 if ctx.strict && (node.a == word::EVAL as usize || node.a == word::ARGUMENTS as usize) {
-                    return fail(node.start, Message::StrictEvalOrArguments);
+                    return fail(node.start, SyntaxErrorKind::StrictEvalOrArguments);
                 }
                 return Ok(());
             }
             Tag::Member | Tag::ComputedMember | Tag::PrivateMember => return Ok(()),
             Tag::Parenthesized => {
                 if node.flags & ARROW_ONLY != 0 {
-                    return fail(node.start, Message::InvalidTarget);
+                    return fail(node.start, SyntaxErrorKind::InvalidTarget);
                 }
                 at = node.a;
             }
-            _ => return fail(node.start, Message::InvalidTarget),
+            _ => return fail(node.start, SyntaxErrorKind::InvalidTarget),
         }
         steps += 1;
     }
-    fail(0, Message::TooDeep)
+    fail(0, SyntaxErrorKind::TooDeep)
 }
 
 /// Whether the expression `index`, through parentheses, is a call that non-strict code may assign to: its
@@ -541,7 +544,7 @@ pub(crate) fn require_assignable(p: &Parser, index: usize, ctx: Context) -> Resu
 /// Turns the expression `index`, the left of `=` or of a for-in or for-of head, into an assignment target: a
 /// simple target or a non-strict call, or an array or object literal read again as an AssignmentPattern (§13.15.5).
 pub(crate) fn to_assignment_target(p: &mut Parser, index: usize, ctx: Context) -> Result<(), SyntaxError> {
-    let Some(node) = p.ast.get(index) else { return fail(0, Message::InvalidTarget) };
+    let Some(node) = p.ast.get(index) else { return fail(0, SyntaxErrorKind::InvalidTarget) };
     match node.tag {
         Tag::Array | Tag::Object => to_pattern(p, index, ctx, false, MAX_PATTERN_DEPTH),
         Tag::Parenthesized => {
@@ -549,7 +552,7 @@ pub(crate) fn to_assignment_target(p: &mut Parser, index: usize, ctx: Context) -
             let inner = node.a;
             let inner_tag = tag_of(p, inner);
             if inner_tag == Tag::Array || inner_tag == Tag::Object {
-                return fail(node.start, Message::InvalidTarget);
+                return fail(node.start, SyntaxErrorKind::InvalidTarget);
             }
             require_assignable(p, index, ctx)
         }
@@ -565,20 +568,20 @@ pub(crate) const MAX_PATTERN_DEPTH: u32 = 3000;
 /// otherwise targets may be any simple assignment target.
 pub(crate) fn to_pattern(p: &mut Parser, index: usize, ctx: Context, binding: bool, depth: u32) -> Result<(), SyntaxError> {
     let d = deeper(depth, 0)?;
-    let Some(node) = p.ast.get(index) else { return fail(0, Message::InvalidTarget) };
+    let Some(node) = p.ast.get(index) else { return fail(0, SyntaxErrorKind::InvalidTarget) };
     match node.tag {
         Tag::Array => {
             if let Some(slot) = p.ast.nodes.get_mut(index) {
                 slot.tag = Tag::ArrayPattern;
             }
-            let count = p.ast.count(node.a).ok_or(SyntaxError { at: node.start, message: Message::InvalidTarget })?;
+            let count = p.ast.count(node.a).ok_or(SyntaxError { at: node.start, kind: SyntaxErrorKind::InvalidTarget })?;
             let mut i = 0;
             while i < count {
-                let element = p.ast.item(node.a, i).ok_or(SyntaxError { at: node.start, message: Message::InvalidTarget })?;
+                let element = p.ast.item(node.a, i).ok_or(SyntaxError { at: node.start, kind: SyntaxErrorKind::InvalidTarget })?;
                 if element != ast::NOTHING {
                     if tag_of(p, element) == Tag::Spread {
                         if i + 1 != count || node.flags & ast::TRAILING_COMMA != 0 {
-                            return fail(node.start, Message::Rest);
+                            return fail(node.start, SyntaxErrorKind::InvalidRest);
                         }
                         to_rest(p, element, ctx, binding, d)?;
                     } else {
@@ -593,21 +596,24 @@ pub(crate) fn to_pattern(p: &mut Parser, index: usize, ctx: Context, binding: bo
             if let Some(slot) = p.ast.nodes.get_mut(index) {
                 slot.tag = Tag::ObjectPattern;
             }
-            let count = p.ast.count(node.a).ok_or(SyntaxError { at: node.start, message: Message::InvalidTarget })?;
+            let count = p.ast.count(node.a).ok_or(SyntaxError { at: node.start, kind: SyntaxErrorKind::InvalidTarget })?;
             let mut i = 0;
             while i < count {
-                let property = p.ast.item(node.a, i).ok_or(SyntaxError { at: node.start, message: Message::InvalidTarget })?;
-                let Some(prop) = p.ast.get(property) else { return fail(node.start, Message::InvalidTarget) };
+                let property = p.ast.item(node.a, i).ok_or(SyntaxError { at: node.start, kind: SyntaxErrorKind::InvalidTarget })?;
+                let Some(prop) = p.ast.get(property) else { return fail(node.start, SyntaxErrorKind::InvalidTarget) };
                 let kind = prop.flags & 0xff;
                 if kind == ast::PROPERTY_SPREAD {
                     // AssignmentRestProperty ends the pattern: no property and no comma after it (§13.15.5).
                     if i + 1 != count || node.flags & ast::TRAILING_COMMA != 0 {
-                        return fail(prop.start, Message::Rest);
+                        return fail(prop.start, SyntaxErrorKind::InvalidRest);
+                    }
+                    if let Some(slot) = p.ast.nodes.get_mut(property) {
+                        slot.flags = slot.flags | ast::PROPERTY_REST;
                     }
                     // `...rest` in an object pattern takes a name, or for assignment a simple target.
                     if binding {
                         if tag_of(p, prop.a) != Tag::Identifier {
-                            return fail(prop.start, Message::InvalidTarget);
+                            return fail(prop.start, SyntaxErrorKind::InvalidTarget);
                         }
                         check_binding_name(p, prop.a, ctx)?;
                     } else {
@@ -630,21 +636,21 @@ pub(crate) fn to_pattern(p: &mut Parser, index: usize, ctx: Context, binding: bo
                         slot.flags = (slot.flags & !0xff) | ast::PROPERTY_INIT;
                     }
                 } else {
-                    return fail(prop.start, Message::InvalidTarget);
+                    return fail(prop.start, SyntaxErrorKind::InvalidTarget);
                 }
                 i += 1;
             }
             Ok(())
         }
-        _ => fail(node.start, Message::InvalidTarget),
+        _ => fail(node.start, SyntaxErrorKind::InvalidTarget),
     }
 }
 
 /// A pattern's element: a target, or a target with a default (`x = 1`), which becomes an AssignmentPattern.
 pub(crate) fn to_element(p: &mut Parser, index: usize, ctx: Context, binding: bool, depth: u32) -> Result<(), SyntaxError> {
     let d = deeper(depth, 0)?;
-    let Some(node) = p.ast.get(index) else { return fail(0, Message::InvalidTarget) };
-    if node.tag == Tag::Assign && node.flags == Op::Assign as u32 {
+    let Some(node) = p.ast.get(index) else { return fail(0, SyntaxErrorKind::InvalidTarget) };
+    if node.tag == Tag::Assign && node.op == Op::Assign {
         to_target(p, node.a, ctx, binding, d)?;
         if let Some(slot) = p.ast.nodes.get_mut(index) {
             slot.tag = Tag::AssignmentPattern;
@@ -669,18 +675,18 @@ pub(crate) fn to_target(p: &mut Parser, index: usize, ctx: Context, binding: boo
     }
     if binding {
         if tag != Tag::Identifier {
-            return fail(0, Message::InvalidTarget);
+            return fail(0, SyntaxErrorKind::InvalidTarget);
         }
         return check_binding_name(p, index, ctx);
     }
     if tag == Tag::Parenthesized {
         let inner = match p.ast.get(index) {
             Some(node) => node.a,
-            None => return fail(0, Message::InvalidTarget),
+            None => return fail(0, SyntaxErrorKind::InvalidTarget),
         };
         let inner_tag = tag_of(p, inner);
         if inner_tag == Tag::Array || inner_tag == Tag::Object {
-            return fail(0, Message::InvalidTarget);
+            return fail(0, SyntaxErrorKind::InvalidTarget);
         }
     }
     require_simple_target(p, index, ctx)
@@ -689,9 +695,9 @@ pub(crate) fn to_target(p: &mut Parser, index: usize, ctx: Context, binding: boo
 /// A rest element (`...x`): a target without a default.
 pub(crate) fn to_rest(p: &mut Parser, index: usize, ctx: Context, binding: bool, depth: u32) -> Result<(), SyntaxError> {
     let d = deeper(depth, 0)?;
-    let Some(node) = p.ast.get(index) else { return fail(0, Message::InvalidTarget) };
+    let Some(node) = p.ast.get(index) else { return fail(0, SyntaxErrorKind::InvalidTarget) };
     if tag_of(p, node.a) == Tag::Assign {
-        return fail(node.start, Message::Rest);
+        return fail(node.start, SyntaxErrorKind::InvalidRest);
     }
     to_target(p, node.a, ctx, binding, d)?;
     if let Some(slot) = p.ast.nodes.get_mut(index) {
@@ -702,9 +708,9 @@ pub(crate) fn to_rest(p: &mut Parser, index: usize, ctx: Context, binding: bool,
 
 /// Checks that the Identifier node `index` may be bound in `ctx`.
 pub(crate) fn check_binding_name(p: &Parser, index: usize, ctx: Context) -> Result<(), SyntaxError> {
-    let Some(node) = p.ast.get(index) else { return fail(0, Message::InvalidTarget) };
+    let Some(node) = p.ast.get(index) else { return fail(0, SyntaxErrorKind::InvalidTarget) };
     if node.tag != Tag::Identifier {
-        return fail(node.start, Message::InvalidTarget);
+        return fail(node.start, SyntaxErrorKind::InvalidTarget);
     }
     let token = Token {
         kind: Kind::Identifier,
@@ -730,7 +736,7 @@ pub(crate) fn private_name_reference(p: &mut Parser, source: &[u8]) -> Result<us
     if p.class_depth == 0 {
         // Outside every class of the source: valid only in a direct eval in a class that declares it.
         if !p.outer_private.has(token.name) {
-            return fail(token.start, Message::UndeclaredPrivateName);
+            return fail(token.start, SyntaxErrorKind::UndeclaredPrivateName);
         }
         let name = p.ast.add(ast::node(Tag::PrivateName, token.start, token.end, token.name as usize, 0, 0, 0, 0));
         advance(p, source)?;
@@ -762,7 +768,7 @@ fn left_hand_side(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
         || is_punct(&p.token, Punct::LeftBracket) || is_punct(&p.token, Punct::LeftParen)
         || p.token.kind == Kind::NoSubstitutionTemplate || p.token.kind == Kind::TemplateHead;
     if suffix && p.first_cover_initializer != NONE && p.first_cover_initializer >= start {
-        return fail(p.first_cover_initializer, Message::Initializer);
+        return fail(p.first_cover_initializer, SyntaxErrorKind::InvalidInitializer);
     }
     let mut chained = false;
     let is_async_word = tag_of(p, object) == Tag::Identifier
@@ -789,7 +795,7 @@ fn left_hand_side(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
                 object = p.ast.add(ast::node(Tag::ComputedMember, start, p.previous_end, object, property, 0, 0,
                     ast::OPTIONAL));
             } else if p.token.kind == Kind::NoSubstitutionTemplate || p.token.kind == Kind::TemplateHead {
-                return fail(p.token.start, Message::Unexpected);
+                return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
             } else {
                 object = member_name(p, source, object, start, ast::OPTIONAL)?;
             }
@@ -815,7 +821,7 @@ fn left_hand_side(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
             continue;
         } else if p.token.kind == Kind::NoSubstitutionTemplate || p.token.kind == Kind::TemplateHead {
             if chained {
-                return fail(p.token.start, Message::Unexpected);
+                return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
             }
             let template = template_literal(p, source, ctx, d, true)?;
             object = p.ast.add(ast::node(Tag::TaggedTemplate, start, p.previous_end, object, template, 0, 0, 0));
@@ -846,7 +852,7 @@ fn member_name(p: &mut Parser, source: &[u8], object: usize, start: usize, flags
         return Ok(p.ast.add(ast::node(Tag::PrivateMember, start, p.previous_end, object, name, 0, 0, flags)));
     }
     if p.token.kind != Kind::Identifier {
-        return fail(p.token.start, Message::Unexpected);
+        return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
     }
     let name = p.token.name as usize;
     advance(p, source)?;
@@ -886,10 +892,10 @@ fn new_expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
     if is_punct(&p.token, Punct::Dot) {
         advance(p, source)?;
         if !is_word(p, word::TARGET) {
-            return fail(p.token.start, Message::Unexpected);
+            return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
         }
         if !ctx.new_target {
-            return fail(start, Message::NewTarget);
+            return fail(start, SyntaxErrorKind::UnexpectedNewTarget);
         }
         advance(p, source)?;
         return Ok(p.ast.add(ast::leaf(Tag::NewTarget, start, p.previous_end)));
@@ -903,7 +909,7 @@ fn new_expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
         let after = peek(p, source)?;
         if !is_punct(&after, Punct::Dot) {
             // `new import(…)` is not a constructor call.
-            return fail(p.token.start, Message::Unexpected);
+            return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
         }
         import_expression(p, source, ctx, d)?
     } else {
@@ -925,7 +931,7 @@ fn new_expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
             let template = template_literal(p, source, ctx, d, true)?;
             callee = p.ast.add(ast::node(Tag::TaggedTemplate, callee_start, p.previous_end, callee, template, 0, 0, 0));
         } else if is_punct(&p.token, Punct::QuestionDot) {
-            return fail(p.token.start, Message::Unexpected);
+            return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
         } else {
             break;
         }
@@ -942,24 +948,24 @@ fn super_expression(p: &mut Parser, source: &[u8], ctx: Context, call_allowed: b
     advance(p, source)?;
     if is_punct(&p.token, Punct::LeftParen) {
         if !call_allowed || !ctx.super_call {
-            return fail(start, Message::Super);
+            return fail(start, SyntaxErrorKind::UnexpectedSuper);
         }
         return Ok(p.ast.add(ast::leaf(Tag::Super, start, p.previous_end)));
     }
     if is_punct(&p.token, Punct::Dot) || is_punct(&p.token, Punct::LeftBracket) {
         if !ctx.super_property {
-            return fail(start, Message::Super);
+            return fail(start, SyntaxErrorKind::UnexpectedSuper);
         }
         if is_punct(&p.token, Punct::Dot) {
             let after = peek(p, source)?;
             if after.kind == Kind::PrivateName {
                 // `super.#x` is not allowed.
-                return fail(after.start, Message::Super);
+                return fail(after.start, SyntaxErrorKind::UnexpectedSuper);
             }
         }
         return Ok(p.ast.add(ast::leaf(Tag::Super, start, p.previous_end)));
     }
-    fail(start, Message::Super)
+    fail(start, SyntaxErrorKind::UnexpectedSuper)
 }
 
 /// `import.meta` (in a module) or `import(specifier[, options])`.
@@ -967,16 +973,16 @@ fn import_expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) ->
     let d = deeper(depth, p.token.start)?;
     let start = p.token.start;
     if p.token.escaped {
-        return fail(start, Message::EscapedKeyword);
+        return fail(start, SyntaxErrorKind::EscapedKeyword);
     }
     advance(p, source)?;
     if is_punct(&p.token, Punct::Dot) {
         advance(p, source)?;
         if !is_word(p, word::META) {
-            return fail(p.token.start, Message::Unexpected);
+            return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
         }
         if !ctx.module {
-            return fail(start, Message::ImportMeta);
+            return fail(start, SyntaxErrorKind::UnexpectedImportMeta);
         }
         advance(p, source)?;
         return Ok(p.ast.add(ast::leaf(Tag::ImportMeta, start, p.previous_end)));
@@ -1034,7 +1040,7 @@ fn primary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<us
                     }
                 }
                 if is_word(p, word::LET) && ctx.strict {
-                    return fail(start, Message::ReservedWord);
+                    return fail(start, SyntaxErrorKind::ReservedWord);
                 }
             }
             check_identifier(&token, ctx, false)?;
@@ -1046,7 +1052,7 @@ fn primary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<us
         }
         Kind::Number => {
             if token.legacy && ctx.strict {
-                return fail(start, Message::StrictOctal);
+                return fail(start, SyntaxErrorKind::StrictOctal);
             }
             advance(p, source)?;
             Ok(p.ast.add(ast::node(Tag::Number, start, p.previous_end, token.number as usize, 0, 0, 0, 0)))
@@ -1058,7 +1064,7 @@ fn primary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<us
         }
         Kind::String => {
             if token.legacy && ctx.strict {
-                return fail(start, Message::StrictOctal);
+                return fail(start, SyntaxErrorKind::StrictOctal);
             }
             advance(p, source)?;
             Ok(string_node(p, &token))
@@ -1075,7 +1081,7 @@ fn primary(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<us
         Kind::Punct(Punct::LeftBracket) => array_literal(p, source, ctx, d),
         Kind::Punct(Punct::LeftBrace) => object_literal(p, source, ctx, d),
         Kind::Punct(Punct::LeftParen) => parenthesized(p, source, ctx, d),
-        _ => fail(start, Message::Unexpected),
+        _ => fail(start, SyntaxErrorKind::UnexpectedToken),
     }
 }
 
@@ -1094,16 +1100,16 @@ fn regexp_early_errors(source: &[u8], token: &Token) -> Result<(), SyntaxError> 
             Some(b'u') => 32,
             Some(b'v') => 64,
             Some(b'y') => 128,
-            _ => return fail(token.start, Message::RegExp),
+            _ => return fail(token.start, SyntaxErrorKind::InvalidFlags),
         };
         if seen & flag != 0 {
-            return fail(token.start, Message::RegExp);
+            return fail(token.start, SyntaxErrorKind::InvalidFlags);
         }
         seen = seen | flag;
         at += 1;
     }
     if seen & 96 == 96 {
-        return fail(token.start, Message::RegExp);
+        return fail(token.start, SyntaxErrorKind::InvalidFlags);
     }
     Ok(())
 }
@@ -1145,7 +1151,7 @@ fn parenthesized(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Res
             items.push(p.ast.add(ast::node(Tag::Spread, item_start, p.previous_end, target, 0, 0, 0, 0)));
             arrow_only = true;
             if !is_punct(&p.token, Punct::RightParen) {
-                return fail(p.token.start, Message::Rest);
+                return fail(p.token.start, SyntaxErrorKind::InvalidRest);
             }
             break;
         }
@@ -1182,7 +1188,7 @@ pub(crate) fn binding_target_expression(p: &mut Parser, source: &[u8], ctx: Cont
     }
     let token = p.token;
     if token.kind != Kind::Identifier {
-        return fail(token.start, Message::Unexpected);
+        return fail(token.start, SyntaxErrorKind::UnexpectedToken);
     }
     check_identifier(&token, ctx, false)?;
     // A rest parameter named `await` counts as the cover's other `await` names do (§15.9.1).
@@ -1242,14 +1248,14 @@ pub(crate) fn property_name(p: &mut Parser, source: &[u8], ctx: Context, depth: 
         }
         Kind::String => {
             if token.legacy && ctx.strict {
-                return fail(token.start, Message::StrictOctal);
+                return fail(token.start, SyntaxErrorKind::StrictOctal);
             }
             advance(p, source)?;
             Ok((string_node(p, &token), false))
         }
         Kind::Number => {
             if token.legacy && ctx.strict {
-                return fail(token.start, Message::StrictOctal);
+                return fail(token.start, SyntaxErrorKind::StrictOctal);
             }
             advance(p, source)?;
             Ok((p.ast.add(ast::node(Tag::Number, token.start, token.end, token.number as usize, 0, 0, 0, 0)), false))
@@ -1267,7 +1273,7 @@ pub(crate) fn property_name(p: &mut Parser, source: &[u8], ctx: Context, depth: 
             expect(p, source, Punct::RightBracket)?;
             Ok((key, true))
         }
-        _ => fail(token.start, Message::Unexpected),
+        _ => fail(token.start, SyntaxErrorKind::UnexpectedToken),
     }
 }
 
@@ -1360,13 +1366,13 @@ fn object_property(
     }
     if is_punct(&p.token, Punct::Star) {
         if accessor != 0 {
-            return fail(p.token.start, Message::Unexpected);
+            return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
         }
         generator = true;
         advance(p, source)?;
     }
     if p.token.kind == Kind::PrivateName {
-        return fail(p.token.start, Message::Unexpected);
+        return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
     }
     let key_token = p.token;
     let (key, computed) = property_name(p, source, ctx, d)?;
@@ -1406,7 +1412,7 @@ fn object_property(
     }
     // A shorthand: an IdentifierReference, with an initializer only in a pattern.
     if key_token.kind != Kind::Identifier || computed {
-        return fail(key_token.start, Message::Unexpected);
+        return fail(key_token.start, SyntaxErrorKind::UnexpectedToken);
     }
     check_identifier(&key_token, ctx, false)?;
     let value = identifier_node(p, &key_token);
@@ -1416,8 +1422,7 @@ fn object_property(
         }
         advance(p, source)?;
         let initializer = assignment(p, source, ctx, d, false)?;
-        let assign = p.ast.add(ast::node(Tag::Assign, start, p.previous_end, value, initializer, 0, 0,
-            Op::Assign as u32));
+        let assign = p.ast.add(ast::operation(Tag::Assign, start, p.previous_end, value, initializer, Op::Assign));
         return Ok(p.ast.add(ast::node(Tag::Property, start, p.previous_end, key, assign, 0, 0,
             ast::PROPERTY_INIT | ast::PROPERTY_SHORTHAND | ast::PROPERTY_COVER_INITIALIZED)));
     }
@@ -1437,7 +1442,7 @@ pub(crate) fn template_literal(p: &mut Parser, source: &[u8], ctx: Context, dept
         let before = p.token.start;
         let part = p.token;
         if !part.cooked && !tagged {
-            return fail(part.start, Message::TemplateEscape);
+            return fail(part.start, SyntaxErrorKind::InvalidTemplateEscape);
         }
         let flags = if part.cooked { ast::TEMPLATE_COOKED } else { 0 };
         quasis.push(p.ast.add(ast::node(Tag::TemplateElement, part.start, part.end, part.value.start,
@@ -1447,12 +1452,12 @@ pub(crate) fn template_literal(p: &mut Parser, source: &[u8], ctx: Context, dept
             break;
         }
         if part.kind != Kind::TemplateHead && part.kind != Kind::TemplateMiddle {
-            return fail(part.start, Message::Unexpected);
+            return fail(part.start, SyntaxErrorKind::UnexpectedToken);
         }
         advance(p, source)?;
         expressions.push(expression(p, source, with_in, d)?);
         if !is_punct(&p.token, Punct::RightBrace) {
-            return fail(p.token.start, Message::Unexpected);
+            return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
         }
         continue_template(p, source)?;
         progressed(p, source, before)?;

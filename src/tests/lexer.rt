@@ -5,7 +5,8 @@
 //! string and template escapes, regular expression literals, line terminators in trivia, HTML-like comments in a
 //! script and not in a module, hashbangs, and identifiers with escapes.
 
-use crate::lexer::{Goal, Kind, Lexer, MAX_SOURCE, Problem, Punct, Span, Token, next, template_continue};
+use crate::error::SyntaxErrorKind;
+use crate::lexer::{Goal, Kind, Lexer, MAX_SOURCE, Punct, Span, Token, next, template_continue};
 use std::vec::Vec;
 
 /// The tokens of `source` up to its end, each lexed with `goal`.
@@ -28,7 +29,7 @@ fn tokens(source: &[u8], module: bool, goal: Goal) -> (Lexer, Vec<Token>) {
 
 /// The problem with the first token of `source` that fails.
 #[partial]
-fn problem(source: &[u8]) -> Problem {
+fn problem(source: &[u8]) -> SyntaxErrorKind {
     let mut lexer = Lexer::new(false);
     let mut count = 0;
     while count < 100 {
@@ -38,7 +39,7 @@ fn problem(source: &[u8]) -> Problem {
                     panic!("no error");
                 }
             }
-            Err(error) => return error.problem,
+            Err(error) => return error.kind,
         }
         count += 1;
     }
@@ -160,17 +161,17 @@ fn numeric_literals() {
 #[test]
 #[partial]
 fn numeric_literals_refused() {
-    assert!(problem(b"1__0") == Problem::InvalidNumber);
-    assert!(problem(b"1_") == Problem::InvalidNumber);
-    assert!(problem(b"0_1") == Problem::InvalidNumber);
-    assert!(problem(b"08_0") == Problem::InvalidNumber);
-    assert!(problem(b"1._5") == Problem::InvalidNumber);
-    assert!(problem(b"1.5n") == Problem::InvalidNumber);
-    assert!(problem(b"01n") == Problem::InvalidNumber);
-    assert!(problem(b"0x") == Problem::InvalidNumber);
-    assert!(problem(b"1e") == Problem::InvalidNumber);
-    assert!(problem(b"3in x") == Problem::IdentifierAfterNumber);
-    assert!(problem(b"3\\u0061") == Problem::IdentifierAfterNumber);
+    assert!(problem(b"1__0") == SyntaxErrorKind::InvalidNumber);
+    assert!(problem(b"1_") == SyntaxErrorKind::InvalidNumber);
+    assert!(problem(b"0_1") == SyntaxErrorKind::InvalidNumber);
+    assert!(problem(b"08_0") == SyntaxErrorKind::InvalidNumber);
+    assert!(problem(b"1._5") == SyntaxErrorKind::InvalidNumber);
+    assert!(problem(b"1.5n") == SyntaxErrorKind::InvalidNumber);
+    assert!(problem(b"01n") == SyntaxErrorKind::InvalidNumber);
+    assert!(problem(b"0x") == SyntaxErrorKind::InvalidNumber);
+    assert!(problem(b"1e") == SyntaxErrorKind::InvalidNumber);
+    assert!(problem(b"3in x") == SyntaxErrorKind::IdentifierAfterNumber);
+    assert!(problem(b"3\\u0061") == SyntaxErrorKind::IdentifierAfterNumber);
 }
 
 #[test]
@@ -191,11 +192,11 @@ fn string_literals() {
     assert!(value_is(&lexer, &found, &[0x2028]) && !found.escaped);
     let (lexer, found) = only(b"'\xc3\xa4'");
     assert!(value_is(&lexer, &found, &[0xe4]));
-    assert!(problem(b"'abc") == Problem::UnterminatedString);
-    assert!(problem(b"'a\nb'") == Problem::UnterminatedString);
-    assert!(problem(b"'\\x4'") == Problem::InvalidEscape);
-    assert!(problem(b"'\\u{110000}'") == Problem::InvalidEscape);
-    assert!(problem(b"'\xff'") == Problem::Encoding);
+    assert!(problem(b"'abc") == SyntaxErrorKind::UnterminatedString);
+    assert!(problem(b"'a\nb'") == SyntaxErrorKind::UnterminatedString);
+    assert!(problem(b"'\\x4'") == SyntaxErrorKind::InvalidEscape);
+    assert!(problem(b"'\\u{110000}'") == SyntaxErrorKind::InvalidEscape);
+    assert!(problem(b"'\xff'") == SyntaxErrorKind::InvalidUtf8);
 }
 
 #[test]
@@ -220,7 +221,7 @@ fn templates() {
     let raw: [u16; 8] = [0x5c, 0x75, 0x6e, 0x69, 0x63, 0x6f, 0x64, 0x65];
     assert!(span_is(&lexer.units, bad.raw, &raw));
     assert!(!only(b"`\\01`").1.cooked);
-    assert!(problem(b"`abc") == Problem::UnterminatedTemplate);
+    assert!(problem(b"`abc") == SyntaxErrorKind::UnterminatedTemplate);
 }
 
 #[test]
@@ -236,10 +237,10 @@ fn regular_expressions() {
     assert!(divided.len() == 5);
     let mut lexer = Lexer::new(false);
     let error = next(&mut lexer, b"/a\nb/", Goal::RegExp).err().unwrap();
-    assert!(error.problem == Problem::UnterminatedRegExp);
+    assert!(error.kind == SyntaxErrorKind::UnterminatedRegExp);
     let mut lexer = Lexer::new(false);
     let error = next(&mut lexer, b"/a/\\u0067", Goal::RegExp).err().unwrap();
-    assert!(error.problem == Problem::EscapedFlags);
+    assert!(error.kind == SyntaxErrorKind::InvalidFlags);
 }
 
 #[test]
@@ -251,7 +252,7 @@ fn trivia_and_line_terminators() {
     assert!(found[3].newline_before);
     let (_, spaced) = tokens(b"a\xe2\x80\xa9b\xc2\xa0c\xef\xbb\xbfd", false, Goal::Div);
     assert!(spaced.len() == 4 && spaced[1].newline_before && !spaced[2].newline_before);
-    assert!(problem(b"a /* b") == Problem::UnterminatedComment);
+    assert!(problem(b"a /* b") == SyntaxErrorKind::UnterminatedComment);
     let (_, bang) = tokens(b"#!/usr/bin/env x\ny", false, Goal::Div);
     assert!(bang.len() == 1 && bang[0].newline_before);
 }
@@ -279,10 +280,10 @@ fn identifiers() {
     assert!(!plain.escaped && name_is(&lexer, &plain, "$_\u{e4}\u{200c}1"));
     let (lexer, private) = only(b"#x1");
     assert!(private.kind == Kind::PrivateName && name_is(&lexer, &private, "x1"));
-    assert!(problem(b"\\u0030") == Problem::InvalidEscape);
-    assert!(problem(b"a\\u002d") == Problem::InvalidEscape);
-    assert!(problem(b"@") == Problem::UnexpectedCharacter);
-    assert!(problem(b"# x") == Problem::UnexpectedCharacter);
+    assert!(problem(b"\\u0030") == SyntaxErrorKind::InvalidEscape);
+    assert!(problem(b"a\\u002d") == SyntaxErrorKind::InvalidEscape);
+    assert!(problem(b"@") == SyntaxErrorKind::UnexpectedCharacter);
+    assert!(problem(b"# x") == SyntaxErrorKind::UnexpectedCharacter);
 }
 
 #[test]

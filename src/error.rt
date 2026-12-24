@@ -1,0 +1,164 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Why a source is refused.
+
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+
+/// What is wrong with a source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyntaxErrorKind {
+    /// The source is not UTF-8. This is checked first, for the whole source.
+    InvalidUtf8,
+    /// The source is longer than `MAX_SOURCE`.
+    TooLong,
+    /// Nesting deeper than the limit.
+    TooDeep,
+    /// A character that begins no token.
+    UnexpectedCharacter,
+    /// A token that the grammar does not allow there, or the end of the source.
+    UnexpectedToken,
+    /// A line that ends where the grammar does not allow it: after `throw`.
+    UnexpectedLineTerminator,
+    /// A comment that is not closed.
+    UnterminatedComment,
+    /// A string that is not closed on its line.
+    UnterminatedString,
+    /// A template that is not closed.
+    UnterminatedTemplate,
+    /// A regular expression that is not closed on its line.
+    UnterminatedRegExp,
+    /// An escape that is not allowed there.
+    InvalidEscape,
+    /// A template with an escape that only a tagged template may have.
+    InvalidTemplateEscape,
+    /// A number that is not written as the grammar has it, its separators included.
+    InvalidNumber,
+    /// A letter or a digit right after a number.
+    IdentifierAfterNumber,
+    /// A regular expression whose flags are not each one of `dgimsuvy`, once, or are both `u` and `v`, or hold an escape.
+    InvalidFlags,
+    /// A reserved word, or a word that strict code reserves, used as a name.
+    ReservedWord,
+    /// A keyword written with an escape.
+    EscapedKeyword,
+    /// Something that cannot be assigned to, or a pattern that is none.
+    InvalidTarget,
+    /// An initializer where none may be, as in `({a = 1})`, a declaration without the one that it needs, or a second `__proto__`.
+    InvalidInitializer,
+    /// A rest element that is not the last, or that has an initializer.
+    InvalidRest,
+    /// `??` beside `||` or `&&` without parentheses, or a unary operator before `**`.
+    MixedOperators,
+    /// `yield` or `await` where it may not stand.
+    YieldOrAwait,
+    /// `return` outside a function.
+    ReturnOutsideFunction,
+    /// `break` or `continue` with no statement that it can mean, or with a label that names none.
+    InvalidJump,
+    /// A label inside a statement that has the same label.
+    DuplicateLabel,
+    /// `super` where it may not stand.
+    UnexpectedSuper,
+    /// `new.target` outside a function.
+    UnexpectedNewTarget,
+    /// `import.meta` outside a module.
+    UnexpectedImportMeta,
+    /// `arguments` in the initializer of a class's field or in a static block.
+    UnexpectedArguments,
+    /// A declaration where only a statement may stand.
+    UnexpectedDeclaration,
+    /// An octal number or escape of the old kind, or one such as `08`, in strict code.
+    StrictOctal,
+    /// `delete` of a name in strict code.
+    StrictDelete,
+    /// `with` in strict code.
+    StrictWith,
+    /// `eval` or `arguments` bound or assigned in strict code.
+    StrictEvalOrArguments,
+    /// `"use strict"` in a function whose parameters are not all plain names.
+    StrictParameters,
+    /// Two parameters of one name, where that is not allowed.
+    DuplicateParameter,
+    /// A second constructor, a constructor or `prototype` of a kind that may not be, `#constructor`, or a private name declared twice.
+    InvalidClassMember,
+    /// A private name that no class around it declares.
+    UndeclaredPrivateName,
+    /// A name declared again where that is not allowed.
+    Redeclaration,
+    /// `import` or `export` out of place, a name exported twice, or an attribute given twice.
+    InvalidModuleItem,
+    /// The export of a name that the module does not declare.
+    UndeclaredExport,
+}
+
+/// Why a source was refused, and at which byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyntaxError {
+    pub(crate) kind: SyntaxErrorKind,
+    pub(crate) at: usize,
+}
+
+impl SyntaxError {
+    pub fn kind(self) -> SyntaxErrorKind {
+        self.kind
+    }
+
+    /// Where in the source it is, in bytes from 0: where the token starts that is wrong, or what it is part of.
+    pub fn offset(self) -> usize {
+        self.at
+    }
+}
+
+impl Display for SyntaxError {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let text = match self.kind {
+            SyntaxErrorKind::InvalidUtf8 => "the source is not UTF-8",
+            SyntaxErrorKind::TooLong => "the source is too long",
+            SyntaxErrorKind::TooDeep => "nested too deeply",
+            SyntaxErrorKind::UnexpectedCharacter => "unexpected character",
+            SyntaxErrorKind::UnexpectedToken => "unexpected token",
+            SyntaxErrorKind::UnexpectedLineTerminator => "unexpected end of the line",
+            SyntaxErrorKind::UnterminatedComment => "unterminated comment",
+            SyntaxErrorKind::UnterminatedString => "unterminated string",
+            SyntaxErrorKind::UnterminatedTemplate => "unterminated template",
+            SyntaxErrorKind::UnterminatedRegExp => "unterminated regular expression",
+            SyntaxErrorKind::InvalidEscape => "invalid escape",
+            SyntaxErrorKind::InvalidTemplateEscape => "invalid escape in a template without a tag",
+            SyntaxErrorKind::InvalidNumber => "invalid number",
+            SyntaxErrorKind::IdentifierAfterNumber => "a name or a digit right after a number",
+            SyntaxErrorKind::InvalidFlags => "invalid flags of a regular expression",
+            SyntaxErrorKind::ReservedWord => "a reserved word is no name",
+            SyntaxErrorKind::EscapedKeyword => "a keyword written with an escape",
+            SyntaxErrorKind::InvalidTarget => "invalid target of an assignment",
+            SyntaxErrorKind::InvalidInitializer => "an initializer missing or out of place",
+            SyntaxErrorKind::InvalidRest => "a rest element has to be last, without an initializer",
+            SyntaxErrorKind::MixedOperators => "operators that need parentheses between them",
+            SyntaxErrorKind::YieldOrAwait => "`yield` or `await` out of place",
+            SyntaxErrorKind::ReturnOutsideFunction => "`return` outside a function",
+            SyntaxErrorKind::InvalidJump => "`break` or `continue` without a target",
+            SyntaxErrorKind::DuplicateLabel => "a label declared twice",
+            SyntaxErrorKind::UnexpectedSuper => "`super` out of place",
+            SyntaxErrorKind::UnexpectedNewTarget => "`new.target` outside a function",
+            SyntaxErrorKind::UnexpectedImportMeta => "`import.meta` outside a module",
+            SyntaxErrorKind::UnexpectedArguments => "`arguments` out of place",
+            SyntaxErrorKind::UnexpectedDeclaration => "a declaration where a statement has to be",
+            SyntaxErrorKind::StrictOctal => "an old octal number or escape in strict code",
+            SyntaxErrorKind::StrictDelete => "`delete` of a name in strict code",
+            SyntaxErrorKind::StrictWith => "`with` in strict code",
+            SyntaxErrorKind::StrictEvalOrArguments => "`eval` or `arguments` bound or assigned in strict code",
+            SyntaxErrorKind::StrictParameters => "\"use strict\" in a function with parameters that are not plain names",
+            SyntaxErrorKind::DuplicateParameter => "two parameters of one name",
+            SyntaxErrorKind::InvalidClassMember => "invalid member of a class",
+            SyntaxErrorKind::UndeclaredPrivateName => "an undeclared private name",
+            SyntaxErrorKind::Redeclaration => "a name declared twice",
+            SyntaxErrorKind::InvalidModuleItem => "invalid import or export",
+            SyntaxErrorKind::UndeclaredExport => "the export of an undeclared name",
+        };
+        write!(f, "{text} at byte {}", self.at)
+    }
+}
+
+impl Error for SyntaxError {}

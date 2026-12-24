@@ -3,14 +3,15 @@
 
 //! The js_parser crate's tests: sources that parse, and early errors that refuse others.
 
-use crate::parser::{Goals, Message, parse};
+use crate::error::SyntaxErrorKind;
+use crate::parser::{Goals, parse};
 
 fn script() -> Goals {
-    Goals { module: false, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false }
+    Goals { module: false, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false, depth: 3000, keeps: false }
 }
 
 fn module() -> Goals {
-    Goals { module: true, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false }
+    Goals { module: true, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false, depth: 3000, keeps: false }
 }
 
 #[partial]
@@ -19,10 +20,10 @@ fn accepts(source: &[u8], goals: Goals) -> bool {
 }
 
 #[partial]
-fn refuses(source: &[u8], goals: Goals) -> Option<Message> {
+fn refuses(source: &[u8], goals: Goals) -> Option<SyntaxErrorKind> {
     match parse(source, goals, &[]) {
         Ok(_) => None,
-        Err(error) => Some(error.message),
+        Err(error) => Some(error.kind),
     }
 }
 
@@ -117,41 +118,41 @@ fn accepts_12() {
 fn modules() {
     assert!(accepts(b"import a, {b as c, \"d e\" as f} from 'm'; import * as ns from 'n' with { type: 'json' };\
         export default function () {} export {a as default2, c}; export * as \"x y\" from 'o'; await 1;", module()));
-    assert!(refuses(b"export {a}; export {b as a};", module()) == Some(Message::Module));
-    assert!(refuses(b"import {'a' } from 'm';", module()) == Some(Message::Module));
-    assert!(refuses(b"import.meta", script()) == Some(Message::ImportMeta));
+    assert!(refuses(b"export {a}; export {b as a};", module()) == Some(SyntaxErrorKind::InvalidModuleItem));
+    assert!(refuses(b"import {'a' } from 'm';", module()) == Some(SyntaxErrorKind::InvalidModuleItem));
+    assert!(refuses(b"import.meta", script()) == Some(SyntaxErrorKind::UnexpectedImportMeta));
     assert!(accepts(b"import.meta.url", module()));
 }
 
 #[test]
 #[partial]
 fn early_errors() {
-    assert!(refuses(b"'use strict'; with (a) {}", script()) == Some(Message::StrictWith));
-    assert!(refuses(b"'use strict'; 010", script()) == Some(Message::StrictOctal));
-    assert!(refuses(b"function f() { '\\07'; 'use strict'; }", script()) == Some(Message::StrictOctal));
-    assert!(refuses(b"function f(a, a) { 'use strict'; }", script()) == Some(Message::DuplicateParameter));
-    assert!(refuses(b"function f(a = 1) { 'use strict'; }", script()) == Some(Message::StrictNonSimpleParameters));
-    assert!(refuses(b"(a, a) => 1", script()) == Some(Message::DuplicateParameter));
-    assert!(refuses(b"({a = 1})", script()) == Some(Message::Initializer));
-    assert!(refuses(b"a ?? b || c", script()) == Some(Message::Mixing));
-    assert!(refuses(b"-a ** b", script()) == Some(Message::Mixing));
-    assert!(refuses(b"break;", script()) == Some(Message::Jump));
-    assert!(refuses(b"a: a: ;", script()) == Some(Message::DuplicateLabel));
-    assert!(refuses(b"return 1", script()) == Some(Message::Return));
-    assert!(refuses(b"new.target", script()) == Some(Message::NewTarget));
-    assert!(refuses(b"class A { constructor() {} constructor() {} }", script()) == Some(Message::Class));
-    assert!(refuses(b"class A { m() { this.#x } }", script()) == Some(Message::UndeclaredPrivateName));
-    assert!(refuses(b"class A { x = arguments }", script()) == Some(Message::Arguments));
-    assert!(refuses(b"function* g(x = yield) {}", script()) == Some(Message::YieldOrAwait));
-    assert!(refuses(b"async (await) => 1", script()) == Some(Message::YieldOrAwait));
-    assert!(refuses(b"if (a) let [b] = c;", script()) == Some(Message::Declaration));
-    assert!(refuses(b"for (let of x);", script()) == Some(Message::Unexpected));
-    assert!(refuses(b"let let = 1;", script()) == Some(Message::ReservedWord));
-    assert!(refuses(b"v\\u0061r x;", script()) == Some(Message::EscapedKeyword));
-    assert!(refuses(b"`\\unicode`", script()) == Some(Message::TemplateEscape));
-    assert!(refuses(b"a?.b`c`", script()) == Some(Message::Unexpected));
-    assert!(refuses(b"1 = 2", script()) == Some(Message::InvalidTarget));
-    assert!(refuses(b"([a]) = 1", script()) == Some(Message::InvalidTarget));
+    assert!(refuses(b"'use strict'; with (a) {}", script()) == Some(SyntaxErrorKind::StrictWith));
+    assert!(refuses(b"'use strict'; 010", script()) == Some(SyntaxErrorKind::StrictOctal));
+    assert!(refuses(b"function f() { '\\07'; 'use strict'; }", script()) == Some(SyntaxErrorKind::StrictOctal));
+    assert!(refuses(b"function f(a, a) { 'use strict'; }", script()) == Some(SyntaxErrorKind::DuplicateParameter));
+    assert!(refuses(b"function f(a = 1) { 'use strict'; }", script()) == Some(SyntaxErrorKind::StrictParameters));
+    assert!(refuses(b"(a, a) => 1", script()) == Some(SyntaxErrorKind::DuplicateParameter));
+    assert!(refuses(b"({a = 1})", script()) == Some(SyntaxErrorKind::InvalidInitializer));
+    assert!(refuses(b"a ?? b || c", script()) == Some(SyntaxErrorKind::MixedOperators));
+    assert!(refuses(b"-a ** b", script()) == Some(SyntaxErrorKind::MixedOperators));
+    assert!(refuses(b"break;", script()) == Some(SyntaxErrorKind::InvalidJump));
+    assert!(refuses(b"a: a: ;", script()) == Some(SyntaxErrorKind::DuplicateLabel));
+    assert!(refuses(b"return 1", script()) == Some(SyntaxErrorKind::ReturnOutsideFunction));
+    assert!(refuses(b"new.target", script()) == Some(SyntaxErrorKind::UnexpectedNewTarget));
+    assert!(refuses(b"class A { constructor() {} constructor() {} }", script()) == Some(SyntaxErrorKind::InvalidClassMember));
+    assert!(refuses(b"class A { m() { this.#x } }", script()) == Some(SyntaxErrorKind::UndeclaredPrivateName));
+    assert!(refuses(b"class A { x = arguments }", script()) == Some(SyntaxErrorKind::UnexpectedArguments));
+    assert!(refuses(b"function* g(x = yield) {}", script()) == Some(SyntaxErrorKind::YieldOrAwait));
+    assert!(refuses(b"async (await) => 1", script()) == Some(SyntaxErrorKind::YieldOrAwait));
+    assert!(refuses(b"if (a) let [b] = c;", script()) == Some(SyntaxErrorKind::UnexpectedDeclaration));
+    assert!(refuses(b"for (let of x);", script()) == Some(SyntaxErrorKind::UnexpectedToken));
+    assert!(refuses(b"let let = 1;", script()) == Some(SyntaxErrorKind::ReservedWord));
+    assert!(refuses(b"v\\u0061r x;", script()) == Some(SyntaxErrorKind::EscapedKeyword));
+    assert!(refuses(b"`\\unicode`", script()) == Some(SyntaxErrorKind::InvalidTemplateEscape));
+    assert!(refuses(b"a?.b`c`", script()) == Some(SyntaxErrorKind::UnexpectedToken));
+    assert!(refuses(b"1 = 2", script()) == Some(SyntaxErrorKind::InvalidTarget));
+    assert!(refuses(b"([a]) = 1", script()) == Some(SyntaxErrorKind::InvalidTarget));
 }
 
 #[test]
@@ -163,7 +164,7 @@ fn nesting_beyond_the_limit_is_a_syntax_error() {
         deep.push(b'(');
         i += 1;
     }
-    assert!(refuses(&deep, script()) == Some(Message::TooDeep));
+    assert!(refuses(&deep, script()) == Some(SyntaxErrorKind::TooDeep));
 }
 
 #[test]
@@ -189,7 +190,7 @@ fn a_dynamic_function_binds_no_name() {
     // CreateDynamicFunction's source for Function('a', 'b', 'return anonymous'): the function is made by
     // OrdinaryFunctionCreate, so "anonymous" names nothing in it (§20.2.1.1.1).
     let source = b"function anonymous(a,b\n) {\nreturn anonymous\n}";
-    let parsed = match crate::parser::parse_dynamic_function(source, 19, 22, 27, 43, 0) {
+    let parsed = match crate::parser::parse_dynamic_function(source, 19, 22, 27, 43, 0, 3000, false) {
         Ok(parsed) => parsed,
         Err(_) => panic!("the dynamic function parses"),
     };
@@ -203,8 +204,8 @@ fn regexp_literal_early_errors() {
     // §13.2.7.2: a literal whose pattern or flags the regexp grammar refuses is a SyntaxError of the script, before
     // any of it runs; one that it accepts parses, in either goal.
     assert!(accepts(b"if (false) { /(/; }", script()));
-    assert!(refuses(b"/a/gg", script()) == Some(Message::RegExp));
-    assert!(refuses(b"/a/uv", module()) == Some(Message::RegExp));
+    assert!(refuses(b"/a/gg", script()) == Some(SyntaxErrorKind::InvalidFlags));
+    assert!(refuses(b"/a/uv", module()) == Some(SyntaxErrorKind::InvalidFlags));
     assert!(accepts(b"/\\p{ASCII}/u; /\\p{RGI_Emoji}/v; /{/; /\\p{L}/; /\xc3\xa9+/iu", script()));
     assert!(accepts(b"x = a / b / c", script()));
 }
@@ -214,10 +215,10 @@ fn regexp_literal_early_errors() {
 fn a_use_strict_directive_with_non_simple_parameters_is_refused_in_strict_code_too() {
     // §15.2.1 and its siblings: FunctionBodyContainsUseStrict with non-simple parameters is an early error whether
     // or not the code around the function is already strict.
-    assert!(refuses(b"'use strict'; function f([a]) { 'use strict'; }", script()) == Some(Message::StrictNonSimpleParameters));
-    assert!(refuses(b"'use strict'; ((a = 1) => { 'use strict'; })", script()) == Some(Message::StrictNonSimpleParameters));
-    assert!(refuses(b"class C { m({ a }) { 'use strict'; } }", script()) == Some(Message::StrictNonSimpleParameters));
-    assert!(refuses(b"(function (...r) { 'use strict'; })", module()) == Some(Message::StrictNonSimpleParameters));
+    assert!(refuses(b"'use strict'; function f([a]) { 'use strict'; }", script()) == Some(SyntaxErrorKind::StrictParameters));
+    assert!(refuses(b"'use strict'; ((a = 1) => { 'use strict'; })", script()) == Some(SyntaxErrorKind::StrictParameters));
+    assert!(refuses(b"class C { m({ a }) { 'use strict'; } }", script()) == Some(SyntaxErrorKind::StrictParameters));
+    assert!(refuses(b"(function (...r) { 'use strict'; })", module()) == Some(SyntaxErrorKind::StrictParameters));
     assert!(accepts(b"'use strict'; function g([a]) { return a; } function h(a) { 'use strict'; }", script()));
 }
 
@@ -228,8 +229,8 @@ fn a_for_in_or_of_head_makes_an_object_literal_with_initializers_a_pattern() {
     // properties may have initializers; anywhere else such an initializer is an error.
     assert!(accepts(b"var a, x; for ({ a = 1 } of []); for ([{ x = 1 }] of []); for ({ a = 1 } in {});", script()));
     assert!(accepts(b"async function f() { var a; for await ({ a = 1 } of []); }", script()));
-    assert!(refuses(b"for ({ a = 1 };;);", script()) == Some(Message::Initializer));
-    assert!(refuses(b"for ({ a = 1 }, b;;);", script()) == Some(Message::Initializer));
+    assert!(refuses(b"for ({ a = 1 };;);", script()) == Some(SyntaxErrorKind::InvalidInitializer));
+    assert!(refuses(b"for ({ a = 1 }, b;;);", script()) == Some(SyntaxErrorKind::InvalidInitializer));
 }
 
 #[test]
@@ -238,8 +239,8 @@ fn an_arrow_s_body_in_a_static_block_may_name_await() {
     // §15.7.1: `await` may not name or be referenced in a class static block, crossing no function boundary; an
     // arrow's body is past one, while its parameters are not.
     assert!(accepts(b"class C { static { (() => { class await {} }); (() => { var await; }); } }", script()));
-    assert!(refuses(b"class C { static { (await => 0); } }", script()) == Some(Message::YieldOrAwait));
-    assert!(refuses(b"class C { static { class await {} } }", script()) == Some(Message::YieldOrAwait));
+    assert!(refuses(b"class C { static { (await => 0); } }", script()) == Some(SyntaxErrorKind::YieldOrAwait));
+    assert!(refuses(b"class C { static { class await {} } }", script()) == Some(SyntaxErrorKind::YieldOrAwait));
 }
 
 #[test]
@@ -249,11 +250,11 @@ fn a_call_is_an_assignment_target_only_in_non_strict_code() {
     // `=`, a compound assignment, `++`, `--` and a for-in or for-of head; never of a logical assignment, in a
     // destructuring pattern, or in strict code.
     assert!(accepts(b"f() = 1; f() += 1; f()++; --f(); for (f() of []); for (f() in {}); (f()) = 1; async() = 1;", script()));
-    assert!(refuses(b"'use strict'; f() = 1;", script()) == Some(Message::InvalidTarget));
-    assert!(refuses(b"f() &&= 1;", script()) == Some(Message::InvalidTarget));
-    assert!(refuses(b"[f()] = [];", script()) == Some(Message::InvalidTarget));
-    assert!(refuses(b"f?.() = 1;", script()) == Some(Message::InvalidTarget));
-    assert!(refuses(b"f()++;", module()) == Some(Message::InvalidTarget));
+    assert!(refuses(b"'use strict'; f() = 1;", script()) == Some(SyntaxErrorKind::InvalidTarget));
+    assert!(refuses(b"f() &&= 1;", script()) == Some(SyntaxErrorKind::InvalidTarget));
+    assert!(refuses(b"[f()] = [];", script()) == Some(SyntaxErrorKind::InvalidTarget));
+    assert!(refuses(b"f?.() = 1;", script()) == Some(SyntaxErrorKind::InvalidTarget));
+    assert!(refuses(b"f()++;", module()) == Some(SyntaxErrorKind::InvalidTarget));
 }
 
 #[test]
@@ -264,16 +265,16 @@ fn class_fields_named_get_and_labels_named_arguments() {
     assert!(accepts(b"class A { get\n*a() {} static set\n*b() {} }", script()));
     assert!(refuses(b"class A { get *a() {} }", script()).is_some());
     assert!(accepts(b"class C { x = () => { arguments: for (;;) { break arguments; } }; }", script()));
-    assert!(refuses(b"class C { x = () => arguments; }", script()) == Some(Message::Arguments));
+    assert!(refuses(b"class C { x = () => arguments; }", script()) == Some(SyntaxErrorKind::UnexpectedArguments));
 }
 
 #[test]
 #[partial]
 fn await_in_a_default_of_async_arrow_parameters_is_refused() {
     // §15.9.1: an async arrow's parameters may not contain `await`, also on the right of a default.
-    assert!(refuses(b"async(a = await) => {}", script()) == Some(Message::YieldOrAwait));
-    assert!(refuses(b"async(a = await/r/g) => {}", script()) == Some(Message::YieldOrAwait));
-    assert!(refuses(b"async(a, b = (c = await)) => {}", script()) == Some(Message::YieldOrAwait));
+    assert!(refuses(b"async(a = await) => {}", script()) == Some(SyntaxErrorKind::YieldOrAwait));
+    assert!(refuses(b"async(a = await/r/g) => {}", script()) == Some(SyntaxErrorKind::YieldOrAwait));
+    assert!(refuses(b"async(a, b = (c = await)) => {}", script()) == Some(SyntaxErrorKind::YieldOrAwait));
     assert!(accepts(b"var a = await; async(x) => await x; async(a = 1) => {}", script()));
     // A nested function's body is past the parameters: its own await and `await` names do not count.
     assert!(accepts(b"async (a = async () => { await 1; }) => {}; async (a = async () => await 1) => {}", script()));
@@ -285,9 +286,9 @@ fn await_in_a_default_of_async_arrow_parameters_is_refused() {
 fn an_object_literal_with_an_initializer_under_a_member_is_refused() {
     // §13.2.5.1: CoverInitializedName is an error unless the literal becomes an assignment pattern; the base of a
     // member, call or tagged template never does.
-    assert!(refuses(b"[{a = 0}.x] = [];", script()) == Some(Message::Initializer));
+    assert!(refuses(b"[{a = 0}.x] = [];", script()) == Some(SyntaxErrorKind::InvalidInitializer));
     assert!(refuses(b"({a = 0}).x;", script()).is_some());
-    assert!(refuses(b"[{a = 0}['x']] = [];", script()) == Some(Message::Initializer));
+    assert!(refuses(b"[{a = 0}['x']] = [];", script()) == Some(SyntaxErrorKind::InvalidInitializer));
     assert!(accepts(b"[{a = 0}] = [{}]; [{x: 1}.x] = [];", script()));
 }
 
@@ -296,12 +297,12 @@ fn an_object_literal_with_an_initializer_under_a_member_is_refused() {
 fn a_labelled_function_may_not_be_the_body_of_an_if_a_loop_or_a_with() {
     // §14.6.1, §14.7.1.1 and §14.11.1: IsLabelledFunction(Statement); a label's own body may still be one in
     // non-strict code (B.3.1), however many labels stand before it.
-    assert!(refuses(b"if (false) l1: l2: function f() {} else ;", script()) == Some(Message::Declaration));
-    assert!(refuses(b"while (false) l: function f() {}", script()) == Some(Message::Declaration));
-    assert!(refuses(b"for (const x = 0; false; ) l: function f() {}", script()) == Some(Message::Declaration));
-    assert!(refuses(b"for (var x of []) l: function f() {}", script()) == Some(Message::Declaration));
-    assert!(refuses(b"do l: function f() {} while (false)", script()) == Some(Message::Declaration));
-    assert!(refuses(b"with ({}) l: function f() {}", script()) == Some(Message::Declaration));
+    assert!(refuses(b"if (false) l1: l2: function f() {} else ;", script()) == Some(SyntaxErrorKind::UnexpectedDeclaration));
+    assert!(refuses(b"while (false) l: function f() {}", script()) == Some(SyntaxErrorKind::UnexpectedDeclaration));
+    assert!(refuses(b"for (const x = 0; false; ) l: function f() {}", script()) == Some(SyntaxErrorKind::UnexpectedDeclaration));
+    assert!(refuses(b"for (var x of []) l: function f() {}", script()) == Some(SyntaxErrorKind::UnexpectedDeclaration));
+    assert!(refuses(b"do l: function f() {} while (false)", script()) == Some(SyntaxErrorKind::UnexpectedDeclaration));
+    assert!(refuses(b"with ({}) l: function f() {}", script()) == Some(SyntaxErrorKind::UnexpectedDeclaration));
     assert!(accepts(b"l1: l2: function f() {} if (true) l: ; while (false) l: { function g() {} }", script()));
 }
 
@@ -309,9 +310,9 @@ fn a_labelled_function_may_not_be_the_body_of_an_if_a_loop_or_a_with() {
 #[partial]
 fn an_object_assignment_pattern_ends_at_its_rest_property() {
     // §13.15.5: `{ AssignmentPropertyList , AssignmentRestProperty }` has no comma after the rest; a literal may.
-    assert!(refuses(b"var rest; ({...rest,} = {});", script()) == Some(Message::Rest));
-    assert!(refuses(b"var rest; for ({...rest,} of []) ;", script()) == Some(Message::Rest));
-    assert!(refuses(b"var rest; for ({...rest,} in {}) ;", script()) == Some(Message::Rest));
+    assert!(refuses(b"var rest; ({...rest,} = {});", script()) == Some(SyntaxErrorKind::InvalidRest));
+    assert!(refuses(b"var rest; for ({...rest,} of []) ;", script()) == Some(SyntaxErrorKind::InvalidRest));
+    assert!(refuses(b"var rest; for ({...rest,} in {}) ;", script()) == Some(SyntaxErrorKind::InvalidRest));
     assert!(accepts(b"var rest; ({...rest} = {}); var o = {...rest,};", script()));
 }
 
@@ -320,11 +321,11 @@ fn an_object_assignment_pattern_ends_at_its_rest_property() {
 fn an_async_arrow_refuses_await_in_a_nested_arrows_parameters_and_a_comma_after_its_rest() {
     // §15.9.1: the parameters of an async arrow, nested arrows' parameters among them, are read with [+Await]; a
     // nested plain arrow's body is not. ArrowFormalParameters end at their rest.
-    assert!(refuses(b"async(a = await => {}) => {};", script()) == Some(Message::YieldOrAwait));
-    assert!(refuses(b"async(a = (await) => {}) => {};", script()) == Some(Message::YieldOrAwait));
-    assert!(refuses(b"async(a = (...await) => {}) => {};", script()) == Some(Message::YieldOrAwait));
-    assert!(refuses(b"async(a = (b = await/r/g) => {}) => {};", script()) == Some(Message::YieldOrAwait));
+    assert!(refuses(b"async(a = await => {}) => {};", script()) == Some(SyntaxErrorKind::YieldOrAwait));
+    assert!(refuses(b"async(a = (await) => {}) => {};", script()) == Some(SyntaxErrorKind::YieldOrAwait));
+    assert!(refuses(b"async(a = (...await) => {}) => {};", script()) == Some(SyntaxErrorKind::YieldOrAwait));
+    assert!(refuses(b"async(a = (b = await/r/g) => {}) => {};", script()) == Some(SyntaxErrorKind::YieldOrAwait));
     assert!(accepts(b"async(a = () => { var await; }) => {}; async(a = () => await) => {}; (await => 1);", script()));
-    assert!(refuses(b"(async (...a,) => {});", script()) == Some(Message::Rest));
+    assert!(refuses(b"(async (...a,) => {});", script()) == Some(SyntaxErrorKind::InvalidRest));
     assert!(accepts(b"var async = f => f; async(...[1],); async(...[1]);", script()));
 }

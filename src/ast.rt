@@ -22,7 +22,7 @@
 //! | Function | name | parameters list | body list | | `FUNCTION_*` |
 //! | Class | name | heritage | members list | | |
 //! | ClassMember | key | value | | | `MEMBER_*` |
-//! | Unary, Update, Binary, Logical, Assign | operand or left | right | | | the `Op` |
+//! | Unary, Update, Binary, Logical, Assign | operand or left | right | | | (its `op`) |
 //! | Conditional | test | consequent | alternate | | |
 //! | Call, New | callee | arguments list (for `new A` without arguments, the empty list) | | | `OPTIONAL` |
 //! | Member | object | property name | | | `OPTIONAL` |
@@ -140,7 +140,7 @@ pub(crate) enum Tag {
     ImportAttribute,
 }
 
-/// Operators of Unary, Update, Binary, Logical and Assign nodes, in `flags`.
+/// Operators of Unary, Update, Binary, Logical and Assign nodes, in `op`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Op {
     // Unary
@@ -206,6 +206,8 @@ pub(crate) const PROPERTY_SET: u32 = 2;
 pub(crate) const PROPERTY_METHOD: u32 = 3;
 pub(crate) const PROPERTY_SPREAD: u32 = 4;
 pub(crate) const PROPERTY_PROTO: u32 = 5;
+/// A PROPERTY_SPREAD that is the rest of a pattern.
+pub(crate) const PROPERTY_REST: u32 = 0x800;
 pub(crate) const PROPERTY_COMPUTED: u32 = 0x100;
 pub(crate) const PROPERTY_SHORTHAND: u32 = 0x200;
 /// A shorthand with an initializer (`{a = 1}`), allowed only once the object becomes a pattern.
@@ -259,6 +261,8 @@ pub(crate) struct Node {
     pub(crate) c: usize,
     pub(crate) d: usize,
     pub(crate) flags: u32,
+    /// The operator of a Unary, Update, Binary, Logical or Assign node.
+    pub(crate) op: Op,
 }
 
 #[derive(Drop)]
@@ -273,7 +277,7 @@ pub(crate) const NOTHING: usize = 0;
 impl Ast {
     pub(crate) fn new() -> Ast {
         let mut nodes: Vec<Node> = Vec::new();
-        nodes.push(Node { tag: Tag::Nothing, start: 0, end: 0, a: 0, b: 0, c: 0, d: 0, flags: 0 });
+        nodes.push(Node { tag: Tag::Nothing, start: 0, end: 0, a: 0, b: 0, c: 0, d: 0, flags: 0, op: Op::Assign });
         // List 0 is the empty list that NOTHING names, as node 0 is the Nothing node: no list made is NOTHING.
         let mut lists: Vec<usize> = Vec::new();
         lists.push(0);
@@ -325,10 +329,15 @@ impl Ast {
 
 /// A node with no fields.
 pub(crate) fn leaf(tag: Tag, start: usize, end: usize) -> Node {
-    Node { tag, start, end, a: 0, b: 0, c: 0, d: 0, flags: 0 }
+    Node { tag, start, end, a: 0, b: 0, c: 0, d: 0, flags: 0, op: Op::Assign }
 }
 
 /// A node with fields.
 pub(crate) fn node(tag: Tag, start: usize, end: usize, a: usize, b: usize, c: usize, d: usize, flags: u32) -> Node {
-    Node { tag, start, end, a, b, c, d, flags }
+    Node { tag, start, end, a, b, c, d, flags, op: Op::Assign }
+}
+
+/// A node with an operator.
+pub(crate) fn operation(tag: Tag, start: usize, end: usize, a: usize, b: usize, op: Op) -> Node {
+    Node { tag, start, end, a, b, c: 0, d: 0, flags: 0, op }
 }

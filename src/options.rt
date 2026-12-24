@@ -1,0 +1,249 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What is read, and how.
+
+use crate::ast;
+use crate::error::{SyntaxError, SyntaxErrorKind};
+use crate::lexer::{MAX_SOURCE, is_line_terminator};
+use crate::parser::{self, Goals, MAX_DEPTH};
+use crate::text;
+use crate::tree::Tree;
+use std::vec::Vec;
+
+/// How a source is read. The settings about `super`, `new.target`, `arguments` and private names are for the source of a
+/// direct `eval`, which inherits them from the code around the call (section 19.2.1.1).
+#[derive(Clone, Drop, Debug)]
+pub struct Options {
+    max_depth: u32,
+    allow_surrogates: bool,
+    keep_tokens: bool,
+    strict: bool,
+    new_target: bool,
+    super_property: bool,
+    super_call: bool,
+    forbid_arguments: bool,
+    private_names: Vec<Vec<u8>>,
+}
+
+impl Options {
+    /// Nothing but what the standard allows any script, and the limit `MAX_DEPTH`.
+    pub fn new() -> Options {
+        Options {
+            max_depth: MAX_DEPTH,
+            allow_surrogates: false,
+            keep_tokens: false,
+            strict: false,
+            new_target: false,
+            super_property: false,
+            super_call: false,
+            forbid_arguments: false,
+            private_names: Vec::new(),
+        }
+    }
+
+    /// Lowers how many steps of the grammar may nest. More than `MAX_DEPTH` is `MAX_DEPTH`.
+    pub fn max_depth(mut self, steps: u32) -> Options {
+        self.max_depth = if steps < MAX_DEPTH { steps } else { MAX_DEPTH };
+        self
+    }
+
+    /// Takes a surrogate in the source, encoded in three bytes as other code points of its size are: a JavaScript string that
+    /// is evaluated can hold one without its other half.
+    pub fn allow_surrogates(mut self) -> Options {
+        self.allow_surrogates = true;
+        self
+    }
+
+    /// Keeps the tokens and the comments, for `Tree::tokens` and `Tree::comments`.
+    pub fn keep_tokens(mut self) -> Options {
+        self.keep_tokens = true;
+        self
+    }
+
+    /// Reads a script as strict code, whether or not it says `"use strict"`.
+    pub fn strict(mut self) -> Options {
+        self.strict = true;
+        self
+    }
+
+    /// Takes `new.target` outside a function.
+    pub fn allow_new_target(mut self) -> Options {
+        self.new_target = true;
+        self
+    }
+
+    /// Takes `super.name` and `super[name]` outside a method.
+    pub fn allow_super_property(mut self) -> Options {
+        self.super_property = true;
+        self
+    }
+
+    /// Takes `super()` outside a constructor.
+    pub fn allow_super_call(mut self) -> Options {
+        self.super_call = true;
+        self
+    }
+
+    /// Refuses `arguments` outside a function, as in the initializer of a class's field.
+    pub fn forbid_arguments(mut self) -> Options {
+        self.forbid_arguments = true;
+        self
+    }
+
+    /// Takes these private names, written without their `#`, as declared around the source.
+    pub fn private_names(mut self, names: &[&str]) -> Options {
+        for name in names {
+            self.private_names.push(name.as_bytes().to_vec());
+        }
+        self
+    }
+
+    /// Reads a script.
+    pub fn parse_script(&self, source: &[u8]) -> Result<Tree, SyntaxError> {
+        self.parse(source, false)
+    }
+
+    /// Reads a module.
+    pub fn parse_module(&self, source: &[u8]) -> Result<Tree, SyntaxError> {
+        self.parse(source, true)
+    }
+
+    fn parse(&self, source: &[u8], module: bool) -> Result<Tree, SyntaxError> {
+        self.check(source)?;
+        let goals = Goals {
+            module,
+            strict: self.strict,
+            new_target: self.new_target,
+            super_call: self.super_call,
+            super_property: self.super_property,
+            no_arguments: self.forbid_arguments,
+            depth: self.max_depth,
+            keeps: self.keep_tokens,
+        };
+        parser::parse(source, goals, &self.private_names)
+    }
+
+    /// Reads the parameters and the body of a function made at run time, as the `Function` constructor does (section
+    /// 20.2.1.1.1). They are not strict code but for a `"use strict"` in the body, and see nothing of what is around them: of the
+    /// options, only `max_depth`, `allow_surrogates` and `keep_tokens` count.
+    pub fn parse_function(&self, kind: FunctionKind, parameters: &[u8], body: &[u8]) -> Result<Function, SyntaxError> {
+        let (keywords, flags): (&[u8], u32) = match kind {
+            FunctionKind::Normal => (b"function", 0),
+            FunctionKind::Generator => (b"function*", ast::FUNCTION_GENERATOR),
+            FunctionKind::Async => (b"async function", ast::FUNCTION_ASYNC),
+            FunctionKind::AsyncGenerator => (b"async function*", ast::FUNCTION_ASYNC | ast::FUNCTION_GENERATOR),
+        };
+        let mut source: Vec<u8> = Vec::new();
+        source.extend_from_slice(keywords);
+        source.extend_from_slice(b" anonymous(");
+        let parameters_start = source.len();
+        source.extend_from_slice(parameters);
+        let parameters_end = source.len();
+        source.extend_from_slice(b"\n) {\n");
+        let body_start = source.len();
+        source.extend_from_slice(body);
+        let body_end = source.len();
+        source.extend_from_slice(b"\n}");
+        self.check(&source)?;
+        let tree = parser::parse_dynamic_function(&source, parameters_start, parameters_end, body_start, body_end, flags,
+            self.max_depth, self.keep_tokens)?;
+        Ok(Function { source, tree })
+    }
+
+    /// Refuses a source that is too long or, unless surrogates are allowed, not UTF-8.
+    fn check(&self, source: &[u8]) -> Result<(), SyntaxError> {
+        if source.len() > MAX_SOURCE {
+            return Err(SyntaxError { kind: SyntaxErrorKind::TooLong, at: 0 });
+        }
+        if !self.allow_surrogates {
+            if let Err(error) = std::str::from_utf8(source) {
+                return Err(SyntaxError { kind: SyntaxErrorKind::InvalidUtf8, at: error.valid_up_to() });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads a script (section 16.1), such as a file that a page or a program loads.
+pub fn parse_script(source: &[u8]) -> Result<Tree, SyntaxError> {
+    Options::new().parse_script(source)
+}
+
+/// Reads a module (section 16.2), which is strict code and may import and export.
+pub fn parse_module(source: &[u8]) -> Result<Tree, SyntaxError> {
+    Options::new().parse_module(source)
+}
+
+/// The kinds of function that can be made at run time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FunctionKind {
+    Normal,
+    Generator,
+    Async,
+    AsyncGenerator,
+}
+
+/// A function read from its parameters and its body.
+#[derive(Drop)]
+pub struct Function {
+    source: Vec<u8>,
+    tree: Tree,
+}
+
+impl Function {
+    /// The text that the standard makes of the two, `function anonymous(` and so on, in which the tree's places are.
+    pub fn source(&self) -> &[u8] {
+        &self.source
+    }
+
+    /// The tree, whose root is the function.
+    pub fn tree(&self) -> &Tree {
+        &self.tree
+    }
+
+    pub fn into_parts(self) -> (Vec<u8>, Tree) {
+        let Function { source, tree } = self;
+        (source, tree)
+    }
+}
+
+/// A place in a source, by its line and column, both counted from 1. A column is a character.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Position {
+    line: usize,
+    column: usize,
+}
+
+impl Position {
+    pub fn line(self) -> usize {
+        self.line
+    }
+
+    pub fn column(self) -> usize {
+        self.column
+    }
+}
+
+/// The line and the column of the byte `at` of `source`, or of its end if there is no such byte. The four line terminators of
+/// ECMA-262 end a line, and a carriage return with a line feed after it is one.
+pub fn position(source: &[u8], at: usize) -> Position {
+    let mut line: usize = 1;
+    let mut column: usize = 1;
+    let mut place = 0;
+    while place < source.len() && place < at {
+        let (c, length) = match text::decode(source, place) {
+            Some(found) => found,
+            None => (0, 1),
+        };
+        let is_pair = c == 0x0d && source.get(place + 1) == Some(&b'\n');
+        if is_line_terminator(c) && !is_pair {
+            line = line.saturating_add(1);
+            column = 1;
+        } else {
+            column = column.saturating_add(1);
+        }
+        place += length;
+    }
+    Position { line, column }
+}

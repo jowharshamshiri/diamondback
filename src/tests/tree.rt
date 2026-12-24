@@ -1,0 +1,444 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The tree as a caller sees it: each kind of node, the order of a walk, places, tokens, and what the options change.
+
+use crate::{
+    AssignOp, FunctionKind, FunctionRole, Imported, Kind, Node, Options, PropertyKind, Step, SyntaxErrorKind,
+    TokenKind, Tree, parse_module, parse_script, position,
+};
+use std::string::String;
+use std::vec::Vec;
+
+#[partial]
+fn units(units: &[u16]) -> String {
+    String::from_utf16(units).unwrap()
+}
+
+/// What `node` is, without what is below it.
+#[partial]
+fn label(node: Node<'_>, source: &str) -> String {
+    let flag = |is: bool, name: &str| if is { format!(" {name}") } else { String::new() };
+    match node.kind() {
+        Kind::Script { is_strict, .. } => format!("Script{}", flag(is_strict, "strict")),
+        Kind::Module { .. } => String::from("Module"),
+        Kind::Identifier(name) => String::from(name),
+        Kind::Number(value) => format!("{value}"),
+        Kind::BigInt { digits, radix } => format!("BigInt {digits} {radix}"),
+        Kind::String(text) => format!("'{}'", units(text)),
+        Kind::Boolean(value) => format!("{value}"),
+        Kind::Null => String::from("null"),
+        Kind::This => String::from("this"),
+        Kind::Super => String::from("super"),
+        Kind::NewTarget => String::from("new.target"),
+        Kind::ImportMeta => String::from("import.meta"),
+        Kind::RegExp { pattern, flags } => {
+            format!("RegExp {} {}", source.get(pattern.start..pattern.end).unwrap(), source.get(flags.start..flags.end).unwrap())
+        }
+        Kind::Template { parts, values } => {
+            assert!(parts.len().checked_sub(values.len()) == Some(1));
+            String::from("Template")
+        }
+        Kind::TemplatePart { cooked, raw } => match cooked {
+            Some(text) => format!("`{}` {}", units(text), units(raw)),
+            None => format!("invalid {}", units(raw)),
+        },
+        Kind::TaggedTemplate { .. } => String::from("Tagged"),
+        Kind::Array(elements) => {
+            let mut holes: Vec<Node<'_>> = Vec::new();
+            for element in elements {
+                if let Kind::Hole = element.kind() {
+                    holes.push(element);
+                }
+            }
+            format!("Array {} {}", elements.len(), holes.len())
+        }
+        Kind::Hole => String::from("Hole"),
+        Kind::Object(_) => String::from("Object"),
+        Kind::Property { kind, is_computed, is_shorthand, .. } => {
+            let kind = match kind {
+                PropertyKind::Value => "value",
+                PropertyKind::Method => "method",
+                PropertyKind::Getter => "get",
+                PropertyKind::Setter => "set",
+                PropertyKind::Prototype => "proto",
+            };
+            format!("{kind}{}{}", flag(is_computed, "computed"), flag(is_shorthand, "short"))
+        }
+        Kind::Function { role, is_expression, is_async, is_generator, is_strict, is_simple, .. } => {
+            format!("{role:?}{}{}{}{}{}", flag(is_expression, "expression"), flag(is_async, "async"),
+                flag(is_generator, "generator"), flag(is_strict, "strict"), flag(!is_simple, "complex"))
+        }
+        Kind::Class { is_declaration, .. } => format!("Class{}", flag(is_declaration, "declared")),
+        Kind::Member { kind, is_static, is_computed, .. } => {
+            format!("{kind:?}{}{}", flag(is_static, "static"), flag(is_computed, "computed"))
+        }
+        Kind::PrivateName(name) => format!("#{name}"),
+        Kind::StaticBlock(_) => String::from("StaticBlock"),
+        Kind::Unary { op, .. } => format!("{op:?}"),
+        Kind::Update { op, .. } => format!("{op:?}"),
+        Kind::Binary { op, .. } => format!("{op:?}"),
+        Kind::Logical { op, .. } => format!("{op:?}"),
+        Kind::PrivateIn { name, .. } => format!("#{name} in"),
+        Kind::Assign { op, .. } => match op {
+            AssignOp::Assign => String::from("Assign"),
+            AssignOp::Binary(op) => format!("Assign {op:?}"),
+            AssignOp::Logical(op) => format!("Assign {op:?}"),
+        },
+        Kind::Conditional { .. } => String::from("Conditional"),
+        Kind::Call { is_optional, .. } => format!("Call{}", flag(is_optional, "optional")),
+        Kind::New { .. } => String::from("New"),
+        Kind::Dot { name, is_optional, .. } => format!(".{name}{}", flag(is_optional, "optional")),
+        Kind::Index { is_optional, .. } => format!("Index{}", flag(is_optional, "optional")),
+        Kind::PrivateDot { name, is_optional, .. } => format!(".#{name}{}", flag(is_optional, "optional")),
+        Kind::OptionalChain(_) => String::from("Chain"),
+        Kind::ImportCall { .. } => String::from("ImportCall"),
+        Kind::Sequence(_) => String::from("Sequence"),
+        Kind::Parenthesized(_) => String::from("Parenthesized"),
+        Kind::Spread(_) => String::from("Spread"),
+        Kind::Yield { is_delegate, .. } => format!("Yield{}", flag(is_delegate, "delegate")),
+        Kind::Await(_) => String::from("Await"),
+        Kind::ArrayPattern(_) => String::from("ArrayPattern"),
+        Kind::ObjectPattern(_) => String::from("ObjectPattern"),
+        Kind::Default { .. } => String::from("Default"),
+        Kind::Rest(_) => String::from("Rest"),
+        Kind::Empty => String::from("Empty"),
+        Kind::Debugger => String::from("Debugger"),
+        Kind::Expression(_) => String::from("Expression"),
+        Kind::Block(_) => String::from("Block"),
+        Kind::Declaration { kind, .. } => format!("{kind:?}"),
+        Kind::Declarator { .. } => String::from("Declarator"),
+        Kind::If { .. } => String::from("If"),
+        Kind::For { first, test, update, .. } => {
+            format!("For{}{}{}", flag(first.is_some(), "first"), flag(test.is_some(), "test"), flag(update.is_some(), "update"))
+        }
+        Kind::ForIn { .. } => String::from("ForIn"),
+        Kind::ForOf { is_await, .. } => format!("ForOf{}", flag(is_await, "await")),
+        Kind::While { .. } => String::from("While"),
+        Kind::DoWhile { .. } => String::from("DoWhile"),
+        Kind::With { .. } => String::from("With"),
+        Kind::Break(label) => format!("Break {}", label.unwrap_or("-")),
+        Kind::Continue(label) => format!("Continue {}", label.unwrap_or("-")),
+        Kind::Return(_) => String::from("Return"),
+        Kind::Throw(_) => String::from("Throw"),
+        Kind::Switch { .. } => String::from("Switch"),
+        Kind::Case { test, .. } => String::from(if test.is_some() { "Case" } else { "DefaultCase" }),
+        Kind::Labeled { label, .. } => format!("{label}:"),
+        Kind::Try { parameter, handler, finalizer, .. } => {
+            format!("Try{}{}{}", flag(parameter.is_some(), "parameter"), flag(handler.is_some(), "catch"),
+                flag(finalizer.is_some(), "finally"))
+        }
+        Kind::Import { .. } => String::from("Import"),
+        Kind::ImportBinding { imported, .. } => String::from(match imported {
+            Imported::Default => "binding default",
+            Imported::Namespace => "binding *",
+            Imported::Name(_) => "binding",
+        }),
+        Kind::ExportNames { from, .. } => format!("ExportNames{}", flag(from.is_some(), "from")),
+        Kind::ExportBinding { .. } => String::from("binding"),
+        Kind::ExportAll { .. } => String::from("ExportAll"),
+        Kind::ExportDefault(_) => String::from("ExportDefault"),
+        Kind::ExportDeclaration(_) => String::from("ExportDeclaration"),
+        Kind::Attribute { .. } => String::from("Attribute"),
+    }
+}
+
+/// The whole tree: each node's label, and in parentheses what a walk meets below it.
+#[partial]
+fn sketch(tree: &Tree, source: &str) -> String {
+    let mut out = String::new();
+    let mut is_first = true;
+    for step in tree.root().walk() {
+        match step {
+            Step::Enter(node) => {
+                if !is_first {
+                    out.push_str(if out.ends_with('(') { "" } else { ", " });
+                }
+                is_first = false;
+                out.push_str(&label(node, source));
+                out.push('(');
+            }
+            Step::Leave(_) => {
+                if out.ends_with('(') {
+                    out.pop();
+                } else {
+                    out.push(')');
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Checks that the places of `tree` nest and follow one another.
+#[partial]
+fn check_places(tree: &Tree, source: &str) {
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    for step in tree.root().walk() {
+        match step {
+            Step::Enter(node) => {
+                // A method's function has the place of the whole definition, so its key stands in it.
+                let is_method = match node.kind() {
+                    Kind::Function { role, .. } => match role {
+                        FunctionRole::Method | FunctionRole::Getter | FunctionRole::Setter | FunctionRole::Constructor
+                        | FunctionRole::DerivedConstructor => true,
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                assert!((node.start() >= at || is_method) && node.start() <= node.end() && node.end() <= source.len());
+                if let Some(&(start, end)) = open.last() {
+                    assert!(start <= node.start() && node.end() <= end);
+                }
+                assert!(tree.node(node.index()).unwrap().start() == node.start());
+                if !is_method {
+                    at = node.start();
+                }
+                open.push((node.start(), node.end()));
+            }
+            Step::Leave(node) => {
+                assert!(open.pop() == Some((node.start(), node.end())));
+                at = node.end();
+            }
+        }
+    }
+    assert!(open.is_empty());
+}
+
+#[partial]
+fn is_sketched(cases: &[(&str, &str)], module: bool) {
+    for &(source, expected) in cases {
+        let tree = if module { parse_module(source.as_bytes()) } else { parse_script(source.as_bytes()) }.unwrap();
+        let found = sketch(&tree, source);
+        let expected = if module { format!("Module({expected})") } else { format!("Script(Expression({expected}))") };
+        assert!(found == expected, "{source}\n  gives   {found}\n  and not {expected}");
+        check_places(&tree, source);
+    }
+}
+
+#[test]
+#[partial]
+fn section_13_2_literals() {
+    is_sketched(
+        &[
+            ("a", "a"),
+            ("1.5", "1.5"),
+            ("0x1_Fn", "BigInt 1F 16"),
+            ("'a\\n'", "'a\n'"),
+            ("[true, false, null, this]", "Array 4 0(true, false, null, this)"),
+            ("/a[/]b/gi", "RegExp a[/]b gi"),
+            ("[a, , ...b, ,]", "Array 4 2(a, Spread(b))"),
+            ("({a, b: 1, 'c'() {}, get d() {}, set [e](f) {}, __proto__: g, ...h})", "Parenthesized(Object(value short(a), value(b, 1), method('c', Method), get(d, Getter), set computed(e, Setter(f)), proto(__proto__, g), Spread(h)))"),
+            ("`a${b}c\\n${d}`", "Template(`a` a, b, `c\n` c\\n, d, `` )"),
+            ("e`\\u`", "Tagged(e, Template(invalid \\u))"),
+            ("(a, b)", "Parenthesized(Sequence(a, b))"),
+        ],
+        false,
+    );
+}
+
+#[test]
+#[partial]
+fn section_13_3_accesses_and_calls() {
+    is_sketched(
+        &[
+            ("a.b[c](d, ...e)", "Call(Index(.b(a), c), d, Spread(e))"),
+            ("a?.b.c?.[d]?.(e)", "Chain(Call optional(Index optional(.c(.b optional(a)), d), e))"),
+            ("new a.b(c)", "New(.b(a), c)"),
+            ("new a", "New(a)"),
+            ("import('a', b)", "ImportCall('a', b)"),
+        ],
+        false,
+    );
+}
+
+#[test]
+#[partial]
+fn sections_13_4_to_13_15_operators() {
+    is_sketched(
+        &[
+            ("a++ + --b", "Add(PostIncrement(a), PreDecrement(b))"),
+            ("!~-+a", "Not(BitNot(Negative(Positive(a))))"),
+            ("void typeof delete a.b", "Void(Typeof(Delete(.b(a))))"),
+            ("a ** b ** c", "Exponent(a, Exponent(b, c))"),
+            ("a - b - c", "Subtract(Subtract(a, b), c)"),
+            ("a + b * c >>> d < e in f == g & h ^ i | j", "BitOr(BitXor(BitAnd(Equal(In(Less(ShiftRightUnsigned(Add(a, Multiply(b, c)), d), e), f), g), h), i), j)"),
+            ("a && b || c", "Or(And(a, b), c)"),
+            ("a ?? b", "Coalesce(a, b)"),
+            ("a ? b : c", "Conditional(a, b, c)"),
+            ("a = b += c ??= d", "Assign(a, Assign Add(b, Assign Coalesce(c, d)))"),
+            ("[a, b = 1, ...c.d] = e", "Assign(ArrayPattern(a, Default(b, 1), Rest(.d(c))), e)"),
+            ("({a, b: c, d = 1, ...e} = f)", "Parenthesized(Assign(ObjectPattern(value short(a), value(b, c), value short(Default(d, 1)), Rest(e)), f))"),
+        ],
+        false,
+    );
+}
+
+#[test]
+#[partial]
+fn section_15_functions() {
+    is_sketched(
+        &[
+            ("a => b", "Arrow expression(a, b)"),
+            ("async (a, [b], c = 1, ...d) => { return }", "Arrow async complex(a, ArrayPattern(b), Default(c, 1), Rest(d), Return)"),
+            ("(function* a() { yield; yield* b })", "Parenthesized(Expression generator(a, Expression(Yield), Expression(Yield delegate(b))))"),
+            ("(async function () { 'use strict'; await a })", "Parenthesized(Expression async strict(Expression('use strict'), Expression(Await(a))))"),
+            ("(function () { new.target })", "Parenthesized(Expression(Expression(new.target)))"),
+        ],
+        false,
+    );
+}
+
+#[test]
+#[partial]
+fn section_14_statements() {
+    for (source, expected) in [
+        ("var a = 1, {b} = c; let d; const e = 2;", "Var(Declarator(a, 1), Declarator(ObjectPattern(value short(b)), c)), Let(Declarator(d)), Const(Declarator(e, 2))"),
+        ("if (a) b; else {} if (c);", "If(a, Expression(b), Block), If(c, Empty)"),
+        ("for (;;) break; for (var a = 0; b; c) continue;", "For(Break -), For first test update(Var(Declarator(a, 0)), b, c, Continue -)"),
+        ("for (a in b); for (const c of d); for ([e] of f);", "ForIn(a, b, Empty), ForOf(Const(Declarator(c)), d, Empty), ForOf(ArrayPattern(e), f, Empty)"),
+        ("do a; while (b) while (c) d;", "DoWhile(Expression(a), b), While(c, Expression(d))"),
+        ("with (a) b;", "With(a, Expression(b))"),
+        ("a: for (;;) { continue a; } b: { break b; }", "a:(For(Block(Continue a))), b:(Block(Break b))"),
+        ("switch (a) { case b: c; default: }", "Switch(a, Case(b, Expression(c)), DefaultCase)"),
+        ("try { throw a } catch ([b]) {} finally {} try {} catch {}", "Try parameter catch finally(Block(Throw(a)), ArrayPattern(b), Block, Block), Try catch(Block, Block)"),
+        ("function a(b) { debugger; }", "Declaration(a, b, Debugger)"),
+        ("class a extends b { static #c = 1; d; get [e]() {} static { f; } constructor() { super(); super.g; #c in this.#c } }", "Class declared(a, b, Field static(#c, FieldInitializer expression strict(1)), Field(d), Getter computed(e, Getter strict), StaticBlock(Expression(f)), Constructor(constructor, DerivedConstructor strict(Expression(Call(super)), Expression(.g(super)), Expression(#c in(.#c(this))))))"),
+    ] {
+        let tree = parse_script(source.as_bytes()).unwrap();
+        let found = sketch(&tree, source);
+        assert!(found == format!("Script({expected})"), "{source}\n  gives   {found}\n  and not {expected}");
+        check_places(&tree, source);
+    }
+}
+
+#[test]
+#[partial]
+fn section_16_2_modules() {
+    is_sketched(
+        &[
+            ("import a, * as b from 'c'; import 'd' with {type: 'json'};", "Import(binding default(a), binding *(b), 'c'), Import('d', Attribute(type, 'json'))"),
+            ("import {a, b as c, 'd' as e} from 'f'", "Import(binding(a), binding(b, c), binding('d', e), 'f')"),
+            ("let a, b; export {a, b as 'c'}; export {d} from 'e'; export * from 'f'; export * as g from 'h';", "Let(Declarator(a), Declarator(b)), ExportNames(binding(a), binding(b, 'c')), ExportNames from(binding(d), 'e'), ExportAll('f'), ExportAll(g, 'h')"),
+            ("export default function () {} export const a = await import.meta;", "ExportDefault(Declaration strict), ExportDeclaration(Const(Declarator(a, Await(import.meta))))"),
+        ],
+        true,
+    );
+}
+
+#[test]
+#[partial]
+fn strings_hold_halves_of_pairs() {
+    let tree = parse_script(b"'\\ud83d'").unwrap();
+    let Some(Step::Enter(node)) = tree.root().walk().nth(2) else { panic!("a string") };
+    let Kind::String(text) = node.kind() else { panic!("a string") };
+    assert!(text == [0xd83d] && String::from_utf16(text).is_err());
+}
+
+#[test]
+#[partial]
+fn a_source_is_utf_8_unless_surrogates_are_allowed() {
+    let source = b"a = '\xed\xa0\xbd'";
+    let error = parse_script(source).err().unwrap();
+    assert!(error.kind() == SyntaxErrorKind::InvalidUtf8 && error.offset() == 5);
+    assert!(Options::new().allow_surrogates().parse_script(source).is_ok());
+    let error = Options::new().allow_surrogates().parse_script(b"a = '\xff'").err().unwrap();
+    assert!(error.kind() == SyntaxErrorKind::InvalidUtf8 && error.offset() == 5);
+    // Only a string, a template, a comment or a pattern can hold one.
+    assert!(Options::new().allow_surrogates().parse_script(b"\xed\xa0\xbd").is_err());
+}
+
+#[test]
+#[partial]
+fn tokens_and_comments() {
+    let source = "#!x\n/a/g /* b */ + `c${d}e` // f\nasync in g; h.#i";
+    let options = Options::new().keep_tokens().private_names(&["i"]);
+    let tree = options.parse_script(source.as_bytes()).unwrap();
+    let expected = [
+        ("/a/g", TokenKind::RegExp),
+        ("+", TokenKind::Punctuator),
+        ("`c${", TokenKind::Template),
+        ("d", TokenKind::Name),
+        ("}e`", TokenKind::Template),
+        ("async", TokenKind::Name),
+        ("in", TokenKind::Name),
+        ("g", TokenKind::Name),
+        (";", TokenKind::Punctuator),
+        ("h", TokenKind::Name),
+        (".", TokenKind::Punctuator),
+        ("#i", TokenKind::PrivateName),
+    ];
+    assert!(tree.tokens().len() == expected.len());
+    for (token, (text, kind)) in tree.tokens().iter().zip(expected) {
+        assert!(source.get(token.start()..token.end()) == Some(text) && token.kind() == kind);
+    }
+    let mut comments: Vec<(&str, bool)> = Vec::new();
+    for comment in tree.comments() {
+        comments.push((source.get(comment.start()..comment.end()).unwrap(), comment.is_block()));
+    }
+    assert!(comments.as_slice() == [("#!x", false), ("/* b */", true), ("// f", false)]);
+    let without = Options::new().private_names(&["i"]).parse_script(source.as_bytes()).unwrap();
+    assert!(without.tokens().is_empty() && without.comments().is_empty());
+}
+
+#[test]
+#[partial]
+fn an_eval_inherits_what_it_is_told() {
+    let none = Options::new();
+    let cases: [(&str, Options, SyntaxErrorKind); 5] = [
+        ("new.target", Options::new().allow_new_target(), SyntaxErrorKind::UnexpectedNewTarget),
+        ("super.a", Options::new().allow_super_property(), SyntaxErrorKind::UnexpectedSuper),
+        ("super()", Options::new().allow_super_call(), SyntaxErrorKind::UnexpectedSuper),
+        ("a.#b", Options::new().private_names(&["b"]), SyntaxErrorKind::UndeclaredPrivateName),
+        ("class A { c() { this.#b } }", Options::new().private_names(&["b"]), SyntaxErrorKind::UndeclaredPrivateName),
+    ];
+    for (source, options, kind) in &cases {
+        assert!(options.parse_script(source.as_bytes()).is_ok());
+        assert!(none.parse_script(source.as_bytes()).err().unwrap().kind() == *kind);
+    }
+    for (source, options, kind) in [
+        ("with (a) b", Options::new().strict(), SyntaxErrorKind::StrictWith),
+        ("arguments", Options::new().forbid_arguments(), SyntaxErrorKind::UnexpectedArguments),
+    ] {
+        assert!(none.parse_script(source.as_bytes()).is_ok());
+        assert!(options.parse_script(source.as_bytes()).err().unwrap().kind() == kind);
+    }
+}
+
+#[test]
+#[partial]
+fn section_20_2_1_1_1_functions_made_at_run_time() {
+    let options = Options::new();
+    let function = options.parse_function(FunctionKind::AsyncGenerator, b"a, b = 1", b"yield await a").unwrap();
+    assert!(function.source() == b"async function* anonymous(a, b = 1\n) {\nyield await a\n}");
+    let Kind::Function { role, name, parameters, is_async, is_generator, .. } = function.tree().root().kind() else {
+        panic!("a function")
+    };
+    assert!(role == FunctionRole::Expression && name.is_none() && parameters.len() == 2 && is_async && is_generator);
+    // A comment may be open to the end of its line, but neither text may reach into the other.
+    assert!(options.parse_function(FunctionKind::Normal, b"a // b", b"return a // c").is_ok());
+    for (parameters, body) in [("a) { }, function (", ""), ("/*", "*/"), ("", "} function b() {"), ("a = `", "`"), ("a", "let a")] {
+        assert!(options.parse_function(FunctionKind::Normal, parameters.as_bytes(), body.as_bytes()).is_err());
+    }
+}
+
+#[test]
+#[partial]
+fn lines_and_columns() {
+    let source = "a\r\nb\u{e9}c\u{2028}d\n\re";
+    for (text, line, column) in [("a", 1, 1), ("b", 2, 1), ("c", 2, 3), ("d", 3, 1), ("e", 5, 1)] {
+        let found = position(source.as_bytes(), source.find(text).unwrap());
+        assert!(found.line() == line && found.column() == column);
+    }
+    assert!(position(source.as_bytes(), usize::MAX).column() == 2);
+    assert!(position(b"", 0).line() == 1);
+}
+
+#[test]
+#[partial]
+fn errors_say_what_and_where() {
+    let error = parse_script(b"let a;\nlet a;").err().unwrap();
+    assert!(error.to_string() == "a name declared twice at byte 11");
+    assert!(parse_script(b"a +").err().unwrap().offset() == 3);
+}

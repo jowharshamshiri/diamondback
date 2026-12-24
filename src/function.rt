@@ -9,8 +9,10 @@
 use crate::ast::{self, Tag};
 use crate::expression::{self, to_element, to_rest};
 use crate::statement::{binding_target, directive_prologue, statement_list_item};
-use crate::parser::{Context, Label, Message, Parser, SyntaxError, advance, check_identifier, deeper, eat, expect, progressed, fail, identifier_node, is_punct, is_word, peek, begin_list, bind, declare_var, is_listed, key_is, PrivateName, PrivateUse};
+use crate::error::{SyntaxError, SyntaxErrorKind};
+use crate::parser::{Context, Label, Parser, advance, check_identifier, deeper, eat, expect, progressed, fail, identifier_node, is_punct, is_word, peek, begin_list, bind, finish, declare_var, is_listed, key_is, PrivateName, PrivateUse};
 use crate::scope;
+use crate::tree::Tree;
 use crate::lexer::{Kind, Punct, Span, Token};
 use crate::names::word;
 use std::vec::Vec;
@@ -147,7 +149,7 @@ fn check_parameters(
     let d = deeper(depth, 0)?;
     let simple = simple_parameters(p, list);
     if uses_strict && !simple {
-        return fail(start, Message::StrictNonSimpleParameters);
+        return fail(start, SyntaxErrorKind::StrictParameters);
     }
     let mut names: Vec<(u32, usize)> = Vec::new();
     let Some(count) = p.ast.count(list) else { return Ok(simple) };
@@ -163,14 +165,14 @@ fn check_parameters(
         let (name, at) = names[k];
         if ctx.strict {
             if name == word::EVAL || name == word::ARGUMENTS {
-                return fail(at, Message::StrictEvalOrArguments);
+                return fail(at, SyntaxErrorKind::StrictEvalOrArguments);
             }
             if crate::parser::is_strict_reserved(name) {
-                return fail(at, Message::ReservedWord);
+                return fail(at, SyntaxErrorKind::ReservedWord);
             }
         }
         if is_listed(p, name) && (ctx.strict || unique || !simple) {
-            return fail(at, Message::DuplicateParameter);
+            return fail(at, SyntaxErrorKind::DuplicateParameter);
         }
         k += 1;
     }
@@ -191,7 +193,7 @@ fn formal_parameters(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) ->
             let target = binding_target(p, source, parameter_ctx, d)?;
             items.push(p.ast.add(ast::node(Tag::RestElement, start, p.previous_end, target, 0, 0, 0, 0)));
             if !is_punct(&p.token, Punct::RightParen) {
-                return fail(p.token.start, Message::Rest);
+                return fail(p.token.start, SyntaxErrorKind::InvalidRest);
             }
             break;
         }
@@ -241,7 +243,7 @@ fn function_statements(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) 
     while !is_punct(&p.token, Punct::RightBrace) {
         let before = p.token.start;
         if p.token.kind == Kind::End {
-            return fail(p.token.start, Message::Unexpected);
+            return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
         }
         items.push(statement_list_item(p, source, body_ctx, d)?);
         progressed(p, source, before)?;
@@ -266,7 +268,7 @@ fn function_rest(
     let parameters = formal_parameters(p, source, ctx, d)?;
     p.first_yield_or_await = outer_yield;
     if flags & ast::FUNCTION_GETTER != 0 && p.ast.count(parameters) != Some(0) {
-        return fail(start, Message::Unexpected);
+        return fail(start, SyntaxErrorKind::UnexpectedToken);
     }
     if flags & ast::FUNCTION_SETTER != 0 {
         let one = p.ast.count(parameters) == Some(1);
@@ -278,7 +280,7 @@ fn function_rest(
             None => true,
         };
         if !one || rest {
-            return fail(start, Message::Unexpected);
+            return fail(start, SyntaxErrorKind::UnexpectedToken);
         }
     }
     let (body, uses_strict) = function_body(p, source, ctx, d, parameters)?;
@@ -323,13 +325,13 @@ pub(crate) fn function_declaration(
 ) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
     if p.token.escaped {
-        return fail(p.token.start, Message::EscapedKeyword);
+        return fail(p.token.start, SyntaxErrorKind::EscapedKeyword);
     }
     advance(p, source)?;
     let generator = eat(p, source, Punct::Star)?;
     let token = p.token;
     if token.kind != Kind::Identifier {
-        return fail(token.start, Message::Unexpected);
+        return fail(token.start, SyntaxErrorKind::UnexpectedToken);
     }
     check_identifier(&token, ctx, true)?;
     advance(p, source)?;
@@ -357,7 +359,7 @@ pub(crate) fn function_expression(
 ) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
     if p.token.escaped {
-        return fail(p.token.start, Message::EscapedKeyword);
+        return fail(p.token.start, SyntaxErrorKind::EscapedKeyword);
     }
     advance(p, source)?;
     let generator = eat(p, source, Punct::Star)?;
@@ -485,11 +487,11 @@ pub(crate) fn arrow_from_cover(
     start: usize,
 ) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
-    let Some(node) = p.ast.get(cover) else { return fail(start, Message::Unexpected) };
+    let Some(node) = p.ast.get(cover) else { return fail(start, SyntaxErrorKind::UnexpectedToken) };
     let is_async = node.tag == Tag::Call;
     if is_async && node.flags & expression::ARROW_COVER_REST_COMMA != 0 {
         // AsyncArrowHead's parameters end at their rest (§15.9: ArrowFormalParameters).
-        return fail(start, Message::Rest);
+        return fail(start, SyntaxErrorKind::InvalidRest);
     }
     let flags = if is_async { ast::FUNCTION_ARROW | ast::FUNCTION_ASYNC } else { ast::FUNCTION_ARROW };
     let mut binding_ctx = function_context(ctx, flags);
@@ -497,20 +499,20 @@ pub(crate) fn arrow_from_cover(
     binding_ctx.static_block = ctx.static_block;
     let mut items: Vec<usize> = Vec::new();
     if is_async {
-        let Some(count) = p.ast.count(node.b) else { return fail(start, Message::Unexpected) };
+        let Some(count) = p.ast.count(node.b) else { return fail(start, SyntaxErrorKind::UnexpectedToken) };
         let mut i = 0;
         while i < count {
-            let Some(item) = p.ast.item(node.b, i) else { return fail(start, Message::Unexpected) };
+            let Some(item) = p.ast.item(node.b, i) else { return fail(start, SyntaxErrorKind::UnexpectedToken) };
             items.push(item);
             i += 1;
         }
     } else {
-        let Some(inner) = p.ast.get(node.a) else { return fail(start, Message::Unexpected) };
+        let Some(inner) = p.ast.get(node.a) else { return fail(start, SyntaxErrorKind::UnexpectedToken) };
         if inner.tag == Tag::Sequence {
-            let Some(count) = p.ast.count(inner.a) else { return fail(start, Message::Unexpected) };
+            let Some(count) = p.ast.count(inner.a) else { return fail(start, SyntaxErrorKind::UnexpectedToken) };
             let mut i = 0;
             while i < count {
-                let Some(item) = p.ast.item(inner.a, i) else { return fail(start, Message::Unexpected) };
+                let Some(item) = p.ast.item(inner.a, i) else { return fail(start, SyntaxErrorKind::UnexpectedToken) };
                 items.push(item);
                 i += 1;
             }
@@ -527,7 +529,7 @@ pub(crate) fn arrow_from_cover(
         };
         if is_spread {
             if i + 1 != items.len() {
-                return fail(start, Message::Rest);
+                return fail(start, SyntaxErrorKind::InvalidRest);
             }
             to_rest(p, item, binding_ctx, true, d)?;
         } else {
@@ -595,7 +597,7 @@ fn private_here(p: &Parser, place: usize) -> Option<PrivateName> {
 /// may share one name.
 fn declare_private(p: &mut Parser, name: u32, at: usize, kind: u32, is_static: bool) -> Result<(), SyntaxError> {
     if name == word::CONSTRUCTOR {
-        return fail(at, Message::Class);
+        return fail(at, SyntaxErrorKind::InvalidClassMember);
     }
     let tagged = kind | if is_static { ast::MEMBER_STATIC } else { 0 };
     let last = last_private(p, name);
@@ -605,7 +607,7 @@ fn declare_private(p: &mut Parser, name: u32, at: usize, kind: u32, is_static: b
         let same_placement = (other.kind & ast::MEMBER_STATIC) == (tagged & ast::MEMBER_STATIC);
         // A pair is whole with two: a third would repeat one of them.
         if !accessor_pair || !same_placement || private_here(p, other.before).is_some() {
-            return fail(at, Message::Class);
+            return fail(at, SyntaxErrorKind::InvalidClassMember);
         }
     }
     p.private_names.push(PrivateName { name, class_depth: p.class_depth, kind: tagged, before: last });
@@ -643,7 +645,7 @@ fn close_private_scope(p: &mut Parser) -> Result<(), SyntaxError> {
             if p.outer_private.has(using.name) {
                 continue;
             }
-            return fail(using.at, Message::UndeclaredPrivateName);
+            return fail(using.at, SyntaxErrorKind::UndeclaredPrivateName);
         }
         if !is_listed(p, using.name) {
             using.class_depth = depth - 1;
@@ -670,7 +672,7 @@ pub(crate) fn class(p: &mut Parser, source: &[u8], outer: Context, depth: u32, d
     let d = deeper(depth, p.token.start)?;
     let start = p.token.start;
     if p.token.escaped {
-        return fail(start, Message::EscapedKeyword);
+        return fail(start, SyntaxErrorKind::EscapedKeyword);
     }
     advance(p, source)?;
     let mut ctx = outer;
@@ -685,7 +687,7 @@ pub(crate) fn class(p: &mut Parser, source: &[u8], outer: Context, depth: u32, d
             bind(p, token.name, scope::Kind::Lexical, token.start)?;
         }
     } else if declaration {
-        return fail(p.token.start, Message::Unexpected);
+        return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
     }
     let mut heritage = ast::NOTHING;
     if is_word(p, word::EXTENDS) {
@@ -694,7 +696,7 @@ pub(crate) fn class(p: &mut Parser, source: &[u8], outer: Context, depth: u32, d
     }
     expect(p, source, Punct::LeftBrace)?;
     if p.class_depth >= crate::parser::MAX_DEPTH as usize {
-        return fail(start, Message::TooDeep);
+        return fail(start, SyntaxErrorKind::TooDeep);
     }
     let class_depth = p.class_depth + 1;
     p.class_depth = class_depth;
@@ -719,7 +721,7 @@ fn class_body(p: &mut Parser, source: &[u8], ctx: Context, depth: u32, derived: 
             continue;
         }
         if p.token.kind == Kind::End {
-            return fail(p.token.start, Message::Unexpected);
+            return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
         }
         let member = class_member(p, source, ctx, d, derived, &mut has_constructor)?;
         items.push(member);
@@ -822,7 +824,7 @@ fn class_member(
         }
         if is_constructor_name && !is_static {
             if kind != ast::MEMBER_METHOD || is_async || generator || *has_constructor {
-                return fail(key_token.start, Message::Class);
+                return fail(key_token.start, SyntaxErrorKind::InvalidClassMember);
             }
             *has_constructor = true;
             kind = ast::MEMBER_CONSTRUCTOR;
@@ -832,7 +834,7 @@ fn class_member(
             }
         }
         if is_static && is_prototype_name {
-            return fail(key_token.start, Message::Class);
+            return fail(key_token.start, SyntaxErrorKind::InvalidClassMember);
         }
         if flags & ast::MEMBER_PRIVATE != 0 {
             declare_private(p, key_token.name, key_token.start, kind, is_static)?;
@@ -842,10 +844,10 @@ fn class_member(
     }
     // A field: no modifiers but `static`, an optional initializer, then the field ends.
     if is_async || generator || kind != ast::MEMBER_METHOD {
-        return fail(p.token.start, Message::Unexpected);
+        return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
     }
     if is_constructor_name || (is_static && is_prototype_name) {
-        return fail(key_token.start, Message::Class);
+        return fail(key_token.start, SyntaxErrorKind::InvalidClassMember);
     }
     if flags & ast::MEMBER_PRIVATE != 0 {
         declare_private(p, key_token.name, key_token.start, ast::MEMBER_FIELD, is_static)?;
@@ -872,7 +874,7 @@ fn class_member(
     }
     // A field ends with `;`, or where a semicolon would be inserted.
     if !eat(p, source, Punct::Semicolon)? && !is_punct(&p.token, Punct::RightBrace) && !p.token.newline_before {
-        return fail(p.token.start, Message::Unexpected);
+        return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
     }
     Ok(p.ast.add(ast::node(Tag::ClassMember, start, p.previous_end, key, value, 0, 0, flags | ast::MEMBER_FIELD)))
 }
@@ -901,7 +903,7 @@ fn static_block(p: &mut Parser, source: &[u8], outer: Context, depth: u32, start
     while !is_punct(&p.token, Punct::RightBrace) {
         let before = p.token.start;
         if p.token.kind == Kind::End {
-            failure = Some(SyntaxError { at: p.token.start, message: Message::Unexpected });
+            failure = Some(SyntaxError { at: p.token.start, kind: SyntaxErrorKind::UnexpectedToken });
             break;
         }
         match statement_list_item(p, source, ctx, d) {
@@ -935,8 +937,11 @@ pub(crate) fn dynamic_function(
     body_start: usize,
     body_end: usize,
     kind: u32,
-) -> Result<crate::parser::Parsed, SyntaxError> {
+    depth: u32,
+    keeps: bool,
+) -> Result<Tree, SyntaxError> {
     let mut p = Parser::new(false);
+    p.lexer.keeps = keeps;
     advance(&mut p, source)?;
     let ctx = Context {
         strict: false,
@@ -958,17 +963,17 @@ pub(crate) fn dynamic_function(
     let is_async = kind & ast::FUNCTION_ASYNC != 0;
     if is_async {
         if !is_word(&p, word::ASYNC) {
-            return fail(start, Message::Unexpected);
+            return fail(start, SyntaxErrorKind::UnexpectedToken);
         }
         advance(&mut p, source)?;
     }
     if !is_word(&p, word::FUNCTION) {
-        return fail(start, Message::Unexpected);
+        return fail(start, SyntaxErrorKind::UnexpectedToken);
     }
     advance(&mut p, source)?;
     let generator = eat(&mut p, source, Punct::Star)?;
     if generator != (kind & ast::FUNCTION_GENERATOR != 0) {
-        return fail(start, Message::Unexpected);
+        return fail(start, SyntaxErrorKind::UnexpectedToken);
     }
     let mut flags = ast::FUNCTION_EXPRESSION;
     if is_async {
@@ -985,24 +990,24 @@ pub(crate) fn dynamic_function(
         advance(&mut p, source)?;
     }
     if !is_punct(&p.token, Punct::LeftParen) || p.token.end != parameters_start {
-        return fail(p.token.start, Message::Unexpected);
+        return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
     }
     let outer_yield = p.first_yield_or_await;
-    let parameters = formal_parameters(&mut p, source, inner, crate::parser::MAX_DEPTH)?;
+    let parameters = formal_parameters(&mut p, source, inner, depth)?;
     p.first_yield_or_await = outer_yield;
     // The `)` that closes the parameters is the one that the joining put after them.
     let parameters_closed = p.previous_end >= 2 && p.previous_end - 2 == parameters_end;
     let body_opened = body_start >= 1 && p.token.end == body_start - 1;
     if !parameters_closed || !is_punct(&p.token, Punct::LeftBrace) || !body_opened {
-        return fail(parameters_end, Message::Unexpected);
+        return fail(parameters_end, SyntaxErrorKind::UnexpectedToken);
     }
-    let (body, uses_strict) = function_body(&mut p, source, inner, crate::parser::MAX_DEPTH, parameters)?;
+    let (body, uses_strict) = function_body(&mut p, source, inner, depth, parameters)?;
     if p.previous_end < 2 || p.previous_end - 2 != body_end || p.token.kind != Kind::End {
-        return fail(body_end, Message::Unexpected);
+        return fail(body_end, SyntaxErrorKind::UnexpectedToken);
     }
     let mut final_ctx = inner;
     final_ctx.strict = uses_strict;
-    let simple = check_parameters(&mut p, parameters, final_ctx, false, uses_strict, start, crate::parser::MAX_DEPTH)?;
+    let simple = check_parameters(&mut p, parameters, final_ctx, false, uses_strict, start, depth)?;
     let mut all = flags;
     if uses_strict {
         all = all | ast::FUNCTION_STRICT;
@@ -1012,8 +1017,7 @@ pub(crate) fn dynamic_function(
     }
     let root = p.ast.add(ast::node(Tag::Function, start, p.previous_end, name, parameters, body, 0, all));
     if let Some(unresolved) = p.private_uses.get(0) {
-        return fail(unresolved.at, Message::UndeclaredPrivateName);
+        return fail(unresolved.at, SyntaxErrorKind::UndeclaredPrivateName);
     }
-    let Parser { lexer, ast, .. } = p;
-    Ok(crate::parser::Parsed { ast, root, units: lexer.units, names: lexer.names })
+    Ok(finish(p, root))
 }

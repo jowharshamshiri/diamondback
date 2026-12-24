@@ -1,0 +1,756 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The syntax tree as it is read: handles on its nodes, and what each node is.
+
+use crate::ast::{self, Ast, Op, Tag};
+use crate::lexer::Comment;
+use crate::names::Names;
+use crate::parser::Lexeme;
+use crate::walk::Walk;
+use std::vec::Vec;
+
+/// The syntax tree of a source. It owns all it needs but the source's text, so the source can go.
+#[derive(Drop)]
+pub struct Tree {
+    pub(crate) ast: Ast,
+    pub(crate) root: usize,
+    pub(crate) units: Vec<u16>,
+    pub(crate) names: Names,
+    pub(crate) tokens: Vec<Lexeme>,
+    pub(crate) comments: Vec<Comment>,
+}
+
+impl Tree {
+    /// The node that the whole source is: a script, a module, or a function read by `Options::parse_function`.
+    pub fn root(&self) -> Node<'_> {
+        Node { tree: self, index: self.root }
+    }
+
+    /// How many nodes there are: `Node::index` is below it. Some of them may stand nowhere in the tree.
+    pub fn len(&self) -> usize {
+        self.ast.nodes.len()
+    }
+
+    /// The node whose `Node::index` is `index`.
+    pub fn node(&self, index: usize) -> Option<Node<'_>> {
+        if index == ast::NOTHING || index >= self.ast.nodes.len() {
+            return None;
+        }
+        Some(Node { tree: self, index })
+    }
+
+    /// The tokens in the order of the source, if `Options::keep_tokens` asked for them.
+    pub fn tokens(&self) -> &[Lexeme] {
+        &self.tokens
+    }
+
+    /// The comments in the order of the source, if `Options::keep_tokens` asked for them.
+    pub fn comments(&self) -> &[Comment] {
+        &self.comments
+    }
+
+    fn name(&self, number: usize) -> &str {
+        let bytes = match u32::try_from(number) {
+            Ok(number) => self.names.bytes(number),
+            Err(_) => return "",
+        };
+        match std::str::from_utf8(bytes) {
+            Ok(name) => name,
+            Err(_) => "",
+        }
+    }
+
+    fn units(&self, start: usize, end: usize) -> &[u16] {
+        match self.units.get(start..end) {
+            Some(units) => units,
+            None => &[],
+        }
+    }
+
+    fn list(&self, list: usize) -> Nodes<'_> {
+        let left = match self.ast.count(list) {
+            Some(count) => count,
+            None => 0,
+        };
+        Nodes { tree: self, list, at: 0, left }
+    }
+
+    pub(crate) fn raw_start(&self, index: usize) -> usize {
+        self.raw(index).start
+    }
+
+    fn raw(&self, index: usize) -> ast::Node {
+        match self.ast.get(index) {
+            Some(node) => node,
+            None => ast::leaf(Tag::Nothing, 0, 0),
+        }
+    }
+}
+
+/// A node of a tree: a handle that is free to copy.
+#[derive(Clone, Copy)]
+pub struct Node<'t> {
+    pub(crate) tree: &'t Tree,
+    pub(crate) index: usize,
+}
+
+/// Several nodes in the order of the source: a list that is free to copy, and an iterator over what is left of it.
+#[derive(Clone, Copy)]
+pub struct Nodes<'t> {
+    tree: &'t Tree,
+    list: usize,
+    at: usize,
+    left: usize,
+}
+
+impl<'t> Nodes<'t> {
+    /// How many are left.
+    pub fn len(self) -> usize {
+        self.left
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.left == 0
+    }
+
+    /// The `i`th of those left, from 0.
+    pub fn get(self, i: usize) -> Option<Node<'t>> {
+        if i >= self.left {
+            return None;
+        }
+        let index = self.tree.ast.item(self.list, self.at.saturating_add(i))?;
+        Some(Node { tree: self.tree, index })
+    }
+}
+
+impl<'t> Iterator for Nodes<'t> {
+    type Item = Node<'t>;
+
+    ghost next_gives = { specs.Lifted specs.Gives_node };
+    ghost remaining = { specs.nodes_left };
+
+    fn next(&mut self) -> Option<Node<'t>> {
+        if self.left == 0 {
+            return None;
+        }
+        let index = self.tree.ast.item(self.list, self.at)?;
+        self.at = self.at.saturating_add(1);
+        self.left -= 1;
+        Some(Node { tree: self.tree, index })
+    }
+}
+
+/// A part of the source, from the byte `start` up to `end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    Delete,
+    Void,
+    Typeof,
+    /// `+`
+    Positive,
+    /// `-`
+    Negative,
+    /// `~`
+    BitNot,
+    /// `!`
+    Not,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateOp {
+    PreIncrement,
+    PreDecrement,
+    PostIncrement,
+    PostDecrement,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOp {
+    /// `+`
+    Add,
+    /// `-`
+    Subtract,
+    /// `*`
+    Multiply,
+    /// `/`
+    Divide,
+    /// `%`
+    Remainder,
+    /// `**`
+    Exponent,
+    /// `<<`
+    ShiftLeft,
+    /// `>>`
+    ShiftRight,
+    /// `>>>`
+    ShiftRightUnsigned,
+    /// `&`
+    BitAnd,
+    /// `|`
+    BitOr,
+    /// `^`
+    BitXor,
+    /// `<`
+    Less,
+    /// `>`
+    Greater,
+    /// `<=`
+    LessEqual,
+    /// `>=`
+    GreaterEqual,
+    /// `==`
+    Equal,
+    /// `!=`
+    NotEqual,
+    /// `===`
+    StrictEqual,
+    /// `!==`
+    StrictNotEqual,
+    In,
+    Instanceof,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogicalOp {
+    /// `&&`
+    And,
+    /// `||`
+    Or,
+    /// `??`
+    Coalesce,
+}
+
+/// What an assignment does before it assigns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssignOp {
+    /// `=`: nothing.
+    Assign,
+    /// `+=` and its like.
+    Binary(BinaryOp),
+    /// `&&=`, `||=` and `??=`, which may not assign at all.
+    Logical(LogicalOp),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclarationKind {
+    Var,
+    Let,
+    Const,
+}
+
+/// What a function is written as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FunctionRole {
+    Declaration,
+    Expression,
+    Arrow,
+    Method,
+    Getter,
+    Setter,
+    Constructor,
+    /// The constructor of a class that extends another, which may call `super()`.
+    DerivedConstructor,
+    /// The initializer of a class's field, which runs as a method: it has no parameters, and its body is one expression.
+    FieldInitializer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropertyKind {
+    Value,
+    Method,
+    Getter,
+    Setter,
+    /// `__proto__: value`, which sets the prototype and makes no property. Never in a pattern.
+    Prototype,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberKind {
+    Method,
+    Getter,
+    Setter,
+    Constructor,
+    Field,
+}
+
+/// What an import binds.
+#[derive(Clone, Copy)]
+pub enum Imported<'t> {
+    Default,
+    /// `* as name`.
+    Namespace,
+    /// The export of this name, an `Identifier` or a `String`.
+    Name(Node<'t>),
+}
+
+/// What a node is, and what it is made of. An optional part that the source does not have is None.
+#[derive(Clone, Copy)]
+pub enum Kind<'t> {
+    /// A script. `is_strict` says whether it begins with `"use strict"`, or was read as strict code.
+    Script { body: Nodes<'t>, is_strict: bool },
+    Module { body: Nodes<'t> },
+
+    // Expressions, and names wherever they stand.
+    Identifier(&'t str),
+    Number(f64),
+    /// A BigInt: its digits without separators, and their radix, 2, 8, 10 or 16.
+    BigInt { digits: &'t str, radix: u32 },
+    /// A string's value, in 16-bit units: a JavaScript string can hold half a surrogate pair, which no text in UTF-8 can.
+    /// `String::from_utf16` makes text of it.
+    String(&'t [u16]),
+    Boolean(bool),
+    Null,
+    This,
+    Super,
+    NewTarget,
+    ImportMeta,
+    /// A regular expression. The pattern, whose place this gives, has not been checked. The flags have.
+    RegExp { pattern: Span, flags: Span },
+    /// A template: its parts, each a `TemplatePart`, one more than the values between them.
+    Template { parts: Nodes<'t>, values: Nodes<'t> },
+    /// A part of a template, in 16-bit units as a string is: what it stands for, or None if an escape in it is invalid, which a
+    /// tagged template may have; and what is written, with each line's end as one line feed.
+    TemplatePart { cooked: Option<&'t [u16]>, raw: &'t [u16] },
+    /// A template with a tag before it. `template` is a `Template`.
+    TaggedTemplate { tag: Node<'t>, template: Node<'t> },
+    /// An array: each element an expression, a `Spread` or a `Hole`.
+    Array(Nodes<'t>),
+    /// An element that an array or an array pattern leaves out, as in `[a, , b]`. It has no place in the source.
+    Hole,
+    /// An object: each part a `Property` or a `Spread`.
+    Object(Nodes<'t>),
+    /// A property of an object, or of an object pattern, where `value` is a target. If it is shorthand, as in `{a}`, `key` and
+    /// `value` have the same place.
+    Property { kind: PropertyKind, key: Node<'t>, value: Node<'t>, is_computed: bool, is_shorthand: bool },
+    /// A function, by whatever syntax. `body` is its statements, or one expression. The place of a method, an accessor or a
+    /// constructor is that of its whole definition, from its first modifier but `static` on, as in the text that `toString` gives.
+    Function {
+        role: FunctionRole,
+        name: Option<Node<'t>>,
+        parameters: Nodes<'t>,
+        body: Nodes<'t>,
+        is_expression: bool,
+        is_async: bool,
+        is_generator: bool,
+        is_strict: bool,
+        /// Whether each parameter is a plain name.
+        is_simple: bool,
+    },
+    /// A class: each member a `Member` or a `StaticBlock`.
+    Class { name: Option<Node<'t>>, heritage: Option<Node<'t>>, members: Nodes<'t>, is_declaration: bool },
+    /// A member of a class. The value of all but a field is a function, and that of a field is None or a function whose role is
+    /// `FieldInitializer`.
+    Member { kind: MemberKind, key: Node<'t>, value: Option<Node<'t>>, is_static: bool, is_computed: bool },
+    /// A private name as the key of a member, without its `#`.
+    PrivateName(&'t str),
+    StaticBlock(Nodes<'t>),
+    Unary { op: UnaryOp, operand: Node<'t> },
+    Update { op: UpdateOp, target: Node<'t> },
+    Binary { op: BinaryOp, left: Node<'t>, right: Node<'t> },
+    Logical { op: LogicalOp, left: Node<'t>, right: Node<'t> },
+    /// `#name in object`.
+    PrivateIn { name: &'t str, object: Node<'t> },
+    Assign { op: AssignOp, target: Node<'t>, value: Node<'t> },
+    Conditional { test: Node<'t>, consequent: Node<'t>, alternate: Node<'t> },
+    /// A call. An argument may be a `Spread`.
+    Call { callee: Node<'t>, arguments: Nodes<'t>, is_optional: bool },
+    New { callee: Node<'t>, arguments: Nodes<'t> },
+    /// `object.name`, or `object?.name` if it is optional.
+    Dot { object: Node<'t>, name: &'t str, is_optional: bool },
+    /// `object[key]`
+    Index { object: Node<'t>, key: Node<'t>, is_optional: bool },
+    /// `object.#name`
+    PrivateDot { object: Node<'t>, name: &'t str, is_optional: bool },
+    /// All that an optional access or call skips if what is before `?.` is null or undefined.
+    OptionalChain(Node<'t>),
+    ImportCall { specifier: Node<'t>, options: Option<Node<'t>> },
+    /// Two expressions or more with commas between them.
+    Sequence(Nodes<'t>),
+    Parenthesized(Node<'t>),
+    Spread(Node<'t>),
+    Yield { argument: Option<Node<'t>>, is_delegate: bool },
+    Await(Node<'t>),
+
+    // Patterns. Their targets are names, or in an assignment also accesses.
+    /// An array pattern: each element a target, a `Default`, a `Rest` or a `Hole`.
+    ArrayPattern(Nodes<'t>),
+    /// An object pattern: each part a `Property` or a `Rest`.
+    ObjectPattern(Nodes<'t>),
+    /// A target or a parameter with a default: `target = value`.
+    Default { target: Node<'t>, value: Node<'t> },
+    Rest(Node<'t>),
+
+    // Statements.
+    Empty,
+    Debugger,
+    Expression(Node<'t>),
+    Block(Nodes<'t>),
+    /// Each declarator is a `Declarator`.
+    Declaration { kind: DeclarationKind, declarators: Nodes<'t> },
+    Declarator { target: Node<'t>, value: Option<Node<'t>> },
+    If { test: Node<'t>, consequent: Node<'t>, alternate: Option<Node<'t>> },
+    /// `first` is a declaration or an expression.
+    For { first: Option<Node<'t>>, test: Option<Node<'t>>, update: Option<Node<'t>>, body: Node<'t> },
+    /// `target` is a declaration of one name or pattern, or an assignment's target.
+    ForIn { target: Node<'t>, object: Node<'t>, body: Node<'t> },
+    ForOf { target: Node<'t>, iterable: Node<'t>, body: Node<'t>, is_await: bool },
+    While { test: Node<'t>, body: Node<'t> },
+    DoWhile { body: Node<'t>, test: Node<'t> },
+    With { object: Node<'t>, body: Node<'t> },
+    Break(Option<&'t str>),
+    Continue(Option<&'t str>),
+    Return(Option<Node<'t>>),
+    Throw(Node<'t>),
+    /// Each case is a `Case`.
+    Switch { value: Node<'t>, cases: Nodes<'t> },
+    /// A case of a switch, whose test is None for `default`.
+    Case { test: Option<Node<'t>>, body: Nodes<'t> },
+    Labeled { label: &'t str, body: Node<'t> },
+    /// `parameter` is a name or a pattern. Of `handler` and `finalizer`, one at least is there.
+    Try { block: Node<'t>, parameter: Option<Node<'t>>, handler: Option<Node<'t>>, finalizer: Option<Node<'t>> },
+
+    // Items of a module.
+    /// Each binding is an `ImportBinding`, each attribute an `Attribute`. `from` is a `String`.
+    Import { bindings: Nodes<'t>, from: Node<'t>, attributes: Nodes<'t> },
+    /// `local` is an `Identifier`.
+    ImportBinding { imported: Imported<'t>, local: Node<'t> },
+    /// `export {…}`: each binding is an `ExportBinding`. `from` is a `String`.
+    ExportNames { bindings: Nodes<'t>, from: Option<Node<'t>>, attributes: Nodes<'t> },
+    /// Both are an `Identifier` or a `String`. Without `as` they are one node.
+    ExportBinding { local: Node<'t>, exported: Node<'t> },
+    /// `export * from`, or `export * as name from`, with an `Identifier` or a `String` for a name.
+    ExportAll { name: Option<Node<'t>>, from: Node<'t>, attributes: Nodes<'t> },
+    /// `export default` with an expression, or with a declaration, whose name may be None.
+    ExportDefault(Node<'t>),
+    ExportDeclaration(Node<'t>),
+    /// An attribute of an import, such as `type: "json"`. `key` is an `Identifier` or a `String`, and `value` a `String`.
+    Attribute { key: Node<'t>, value: Node<'t> },
+}
+
+fn binary(op: Op) -> Option<BinaryOp> {
+    let found = match op {
+        Op::Add => BinaryOp::Add,
+        Op::Subtract => BinaryOp::Subtract,
+        Op::Multiply => BinaryOp::Multiply,
+        Op::Divide => BinaryOp::Divide,
+        Op::Remainder => BinaryOp::Remainder,
+        Op::Exponent => BinaryOp::Exponent,
+        Op::ShiftLeft => BinaryOp::ShiftLeft,
+        Op::ShiftRight => BinaryOp::ShiftRight,
+        Op::ShiftRightUnsigned => BinaryOp::ShiftRightUnsigned,
+        Op::BitAnd => BinaryOp::BitAnd,
+        Op::BitOr => BinaryOp::BitOr,
+        Op::BitXor => BinaryOp::BitXor,
+        Op::Less => BinaryOp::Less,
+        Op::Greater => BinaryOp::Greater,
+        Op::LessEqual => BinaryOp::LessEqual,
+        Op::GreaterEqual => BinaryOp::GreaterEqual,
+        Op::Equal => BinaryOp::Equal,
+        Op::NotEqual => BinaryOp::NotEqual,
+        Op::StrictEqual => BinaryOp::StrictEqual,
+        Op::StrictNotEqual => BinaryOp::StrictNotEqual,
+        Op::In => BinaryOp::In,
+        Op::Instanceof => BinaryOp::Instanceof,
+        _ => return None,
+    };
+    Some(found)
+}
+
+fn logical(op: Op) -> LogicalOp {
+    match op {
+        Op::And => LogicalOp::And,
+        Op::Or => LogicalOp::Or,
+        _ => LogicalOp::Coalesce,
+    }
+}
+
+fn role(flags: u32) -> FunctionRole {
+    let has = |flag: u32| flags & flag != 0;
+    if has(ast::FUNCTION_ARROW) {
+        FunctionRole::Arrow
+    } else if has(ast::FUNCTION_CLASS_FIELD_INIT) {
+        FunctionRole::FieldInitializer
+    } else if has(ast::FUNCTION_DERIVED) {
+        FunctionRole::DerivedConstructor
+    } else if has(ast::FUNCTION_CONSTRUCTOR) {
+        FunctionRole::Constructor
+    } else if has(ast::FUNCTION_GETTER) {
+        FunctionRole::Getter
+    } else if has(ast::FUNCTION_SETTER) {
+        FunctionRole::Setter
+    } else if has(ast::FUNCTION_METHOD) {
+        FunctionRole::Method
+    } else if has(ast::FUNCTION_DECLARATION) {
+        FunctionRole::Declaration
+    } else {
+        FunctionRole::Expression
+    }
+}
+
+impl<'t> Node<'t> {
+    /// A number of its own in the tree, below `Tree::len`, for tables that say something of each node.
+    pub fn index(self) -> usize {
+        self.index
+    }
+
+    /// The byte of the source that it starts at.
+    pub fn start(self) -> usize {
+        self.tree.raw(self.index).start
+    }
+
+    /// The byte of the source after its last.
+    pub fn end(self) -> usize {
+        self.tree.raw(self.index).end
+    }
+
+    /// This node and all below it, in the order of the source.
+    pub fn walk(self) -> Walk<'t> {
+        Walk::new(self)
+    }
+
+    fn at(self, index: usize) -> Node<'t> {
+        Node { tree: self.tree, index }
+    }
+
+    fn maybe(self, index: usize) -> Option<Node<'t>> {
+        if index == ast::NOTHING { None } else { Some(self.at(index)) }
+    }
+
+    fn list(self, list: usize) -> Nodes<'t> {
+        self.tree.list(list)
+    }
+
+    /// The name that the Identifier or PrivateName node `index` has.
+    fn name_at(self, index: usize) -> &'t str {
+        self.tree.name(self.tree.raw(index).a)
+    }
+
+    /// What it is, and what it is made of.
+    pub fn kind(self) -> Kind<'t> {
+        let tree = self.tree;
+        let raw = tree.raw(self.index);
+        let has = |flag: u32| raw.flags & flag != 0;
+        match raw.tag {
+            Tag::Nothing => Kind::Hole,
+            Tag::Script => Kind::Script { body: self.list(raw.a), is_strict: has(ast::FUNCTION_STRICT) },
+            Tag::Module => Kind::Module { body: self.list(raw.a) },
+            Tag::Identifier => Kind::Identifier(tree.name(raw.a)),
+            Tag::PrivateName => Kind::PrivateName(tree.name(raw.a)),
+            Tag::Number => Kind::Number(f64::from_bits(raw.a as u64)),
+            Tag::BigInt => Kind::BigInt { digits: tree.name(raw.a), radix: u32::try_from(raw.c).unwrap_or(10) },
+            Tag::String => Kind::String(tree.units(raw.a, raw.b)),
+            Tag::True => Kind::Boolean(true),
+            Tag::False => Kind::Boolean(false),
+            Tag::Null => Kind::Null,
+            Tag::This => Kind::This,
+            Tag::Super => Kind::Super,
+            Tag::NewTarget => Kind::NewTarget,
+            Tag::ImportMeta => Kind::ImportMeta,
+            Tag::RegExp => Kind::RegExp {
+                pattern: Span { start: raw.a, end: raw.b },
+                flags: Span { start: raw.c, end: raw.d },
+            },
+            Tag::Template => Kind::Template { parts: self.list(raw.a), values: self.list(raw.b) },
+            Tag::TemplateElement => Kind::TemplatePart {
+                cooked: if has(ast::TEMPLATE_COOKED) { Some(tree.units(raw.a, raw.b)) } else { None },
+                raw: tree.units(raw.c, raw.d),
+            },
+            Tag::TaggedTemplate => Kind::TaggedTemplate { tag: self.at(raw.a), template: self.at(raw.b) },
+            Tag::Array => Kind::Array(self.list(raw.a)),
+            Tag::Object => Kind::Object(self.list(raw.a)),
+            Tag::Property => {
+                let kind = match raw.flags & 0xff {
+                    ast::PROPERTY_SPREAD => {
+                        let inner = self.at(raw.a);
+                        return if has(ast::PROPERTY_REST) { Kind::Rest(inner) } else { Kind::Spread(inner) };
+                    }
+                    ast::PROPERTY_GET => PropertyKind::Getter,
+                    ast::PROPERTY_SET => PropertyKind::Setter,
+                    ast::PROPERTY_METHOD => PropertyKind::Method,
+                    ast::PROPERTY_PROTO => PropertyKind::Prototype,
+                    _ => PropertyKind::Value,
+                };
+                Kind::Property {
+                    kind,
+                    key: self.at(raw.a),
+                    value: self.at(raw.b),
+                    is_computed: has(ast::PROPERTY_COMPUTED),
+                    is_shorthand: has(ast::PROPERTY_SHORTHAND),
+                }
+            }
+            Tag::Function => Kind::Function {
+                role: role(raw.flags),
+                name: self.maybe(raw.a),
+                parameters: self.list(raw.b),
+                body: self.list(raw.c),
+                is_expression: has(ast::FUNCTION_EXPRESSION_BODY),
+                is_async: has(ast::FUNCTION_ASYNC),
+                is_generator: has(ast::FUNCTION_GENERATOR),
+                is_strict: has(ast::FUNCTION_STRICT),
+                is_simple: has(ast::FUNCTION_SIMPLE_PARAMETERS),
+            },
+            Tag::Class => Kind::Class {
+                name: self.maybe(raw.a),
+                heritage: self.maybe(raw.b),
+                members: self.list(raw.c),
+                is_declaration: has(1),
+            },
+            Tag::ClassMember => {
+                let kind = match raw.flags & 0xff {
+                    ast::MEMBER_STATIC_BLOCK => return Kind::StaticBlock(self.list(tree.raw(raw.b).a)),
+                    ast::MEMBER_GETTER => MemberKind::Getter,
+                    ast::MEMBER_SETTER => MemberKind::Setter,
+                    ast::MEMBER_CONSTRUCTOR => MemberKind::Constructor,
+                    ast::MEMBER_FIELD => MemberKind::Field,
+                    _ => MemberKind::Method,
+                };
+                Kind::Member {
+                    kind,
+                    key: self.at(raw.a),
+                    value: self.maybe(raw.b),
+                    is_static: has(ast::MEMBER_STATIC),
+                    is_computed: has(ast::MEMBER_COMPUTED),
+                }
+            }
+            Tag::StaticBlock => Kind::StaticBlock(self.list(raw.a)),
+            Tag::Unary => {
+                let op = match raw.op {
+                    Op::Delete => UnaryOp::Delete,
+                    Op::Void => UnaryOp::Void,
+                    Op::Typeof => UnaryOp::Typeof,
+                    Op::Positive => UnaryOp::Positive,
+                    Op::Negative => UnaryOp::Negative,
+                    Op::BitNot => UnaryOp::BitNot,
+                    _ => UnaryOp::Not,
+                };
+                Kind::Unary { op, operand: self.at(raw.a) }
+            }
+            Tag::Update => {
+                let op = match raw.op {
+                    Op::PreIncrement => UpdateOp::PreIncrement,
+                    Op::PreDecrement => UpdateOp::PreDecrement,
+                    Op::PostIncrement => UpdateOp::PostIncrement,
+                    _ => UpdateOp::PostDecrement,
+                };
+                Kind::Update { op, target: self.at(raw.a) }
+            }
+            Tag::Binary => Kind::Binary {
+                op: binary(raw.op).unwrap_or(BinaryOp::Add),
+                left: self.at(raw.a),
+                right: self.at(raw.b),
+            },
+            Tag::Logical => Kind::Logical { op: logical(raw.op), left: self.at(raw.a), right: self.at(raw.b) },
+            Tag::PrivateIn => Kind::PrivateIn { name: self.name_at(raw.a), object: self.at(raw.b) },
+            Tag::Assign => {
+                let op = match binary(raw.op) {
+                    Some(op) => AssignOp::Binary(op),
+                    None => match raw.op {
+                        Op::And | Op::Or | Op::Coalesce => AssignOp::Logical(logical(raw.op)),
+                        _ => AssignOp::Assign,
+                    },
+                };
+                Kind::Assign { op, target: self.at(raw.a), value: self.at(raw.b) }
+            }
+            Tag::Conditional => {
+                Kind::Conditional { test: self.at(raw.a), consequent: self.at(raw.b), alternate: self.at(raw.c) }
+            }
+            Tag::Call => {
+                Kind::Call { callee: self.at(raw.a), arguments: self.list(raw.b), is_optional: has(ast::OPTIONAL) }
+            }
+            Tag::New => Kind::New { callee: self.at(raw.a), arguments: self.list(raw.b) },
+            Tag::Member => Kind::Dot { object: self.at(raw.a), name: tree.name(raw.b), is_optional: has(ast::OPTIONAL) },
+            Tag::ComputedMember => {
+                Kind::Index { object: self.at(raw.a), key: self.at(raw.b), is_optional: has(ast::OPTIONAL) }
+            }
+            Tag::PrivateMember => {
+                Kind::PrivateDot { object: self.at(raw.a), name: self.name_at(raw.b), is_optional: has(ast::OPTIONAL) }
+            }
+            Tag::OptionalChain => Kind::OptionalChain(self.at(raw.a)),
+            Tag::ImportCall => Kind::ImportCall { specifier: self.at(raw.a), options: self.maybe(raw.b) },
+            Tag::Sequence => Kind::Sequence(self.list(raw.a)),
+            Tag::Parenthesized => Kind::Parenthesized(self.at(raw.a)),
+            Tag::Spread => Kind::Spread(self.at(raw.a)),
+            Tag::Yield => Kind::Yield { argument: self.maybe(raw.a), is_delegate: has(ast::YIELD_DELEGATE) },
+            Tag::Await => Kind::Await(self.at(raw.a)),
+            Tag::ArrayPattern => Kind::ArrayPattern(self.list(raw.a)),
+            Tag::ObjectPattern => Kind::ObjectPattern(self.list(raw.a)),
+            Tag::AssignmentPattern => Kind::Default { target: self.at(raw.a), value: self.at(raw.b) },
+            Tag::RestElement => Kind::Rest(self.at(raw.a)),
+            Tag::Empty => Kind::Empty,
+            Tag::Debugger => Kind::Debugger,
+            Tag::ExpressionStatement => Kind::Expression(self.at(raw.a)),
+            Tag::Block => Kind::Block(self.list(raw.a)),
+            Tag::VariableDeclaration => {
+                let kind = match raw.flags {
+                    ast::DECLARE_LET => DeclarationKind::Let,
+                    ast::DECLARE_CONST => DeclarationKind::Const,
+                    _ => DeclarationKind::Var,
+                };
+                Kind::Declaration { kind, declarators: self.list(raw.a) }
+            }
+            Tag::Declarator => Kind::Declarator { target: self.at(raw.a), value: self.maybe(raw.b) },
+            Tag::If => Kind::If { test: self.at(raw.a), consequent: self.at(raw.b), alternate: self.maybe(raw.c) },
+            Tag::For => Kind::For {
+                first: self.maybe(raw.a),
+                test: self.maybe(raw.b),
+                update: self.maybe(raw.c),
+                body: self.at(raw.d),
+            },
+            Tag::ForIn => Kind::ForIn { target: self.at(raw.a), object: self.at(raw.b), body: self.at(raw.c) },
+            Tag::ForOf => Kind::ForOf {
+                target: self.at(raw.a),
+                iterable: self.at(raw.b),
+                body: self.at(raw.c),
+                is_await: has(ast::FOR_AWAIT),
+            },
+            Tag::While => Kind::While { test: self.at(raw.a), body: self.at(raw.b) },
+            Tag::DoWhile => Kind::DoWhile { body: self.at(raw.b), test: self.at(raw.a) },
+            Tag::With => Kind::With { object: self.at(raw.a), body: self.at(raw.b) },
+            Tag::Break => Kind::Break(self.label(raw.a)),
+            Tag::Continue => Kind::Continue(self.label(raw.a)),
+            Tag::Return => Kind::Return(self.maybe(raw.a)),
+            Tag::Throw => Kind::Throw(self.at(raw.a)),
+            Tag::Switch => Kind::Switch { value: self.at(raw.a), cases: self.list(raw.b) },
+            Tag::Case => Kind::Case { test: self.maybe(raw.a), body: self.list(raw.b) },
+            Tag::Labeled => Kind::Labeled { label: self.name_at(raw.a), body: self.at(raw.b) },
+            Tag::Try => Kind::Try {
+                block: self.at(raw.a),
+                parameter: self.maybe(raw.b),
+                handler: self.maybe(raw.c),
+                finalizer: self.maybe(raw.d),
+            },
+            Tag::Import => {
+                Kind::Import { bindings: self.list(raw.b), from: self.at(raw.a), attributes: self.list(raw.c) }
+            }
+            Tag::ImportSpecifier => {
+                let imported = match raw.flags {
+                    ast::IMPORT_DEFAULT => Imported::Default,
+                    ast::IMPORT_NAMESPACE => Imported::Namespace,
+                    _ => Imported::Name(self.at(raw.a)),
+                };
+                Kind::ImportBinding { imported, local: self.at(raw.b) }
+            }
+            Tag::ExportNamed => {
+                Kind::ExportNames { bindings: self.list(raw.a), from: self.maybe(raw.b), attributes: self.list(raw.c) }
+            }
+            Tag::ExportSpecifier => Kind::ExportBinding { local: self.at(raw.a), exported: self.at(raw.b) },
+            Tag::ExportAll => {
+                Kind::ExportAll { name: self.maybe(raw.b), from: self.at(raw.a), attributes: self.list(raw.c) }
+            }
+            Tag::ExportDefault => Kind::ExportDefault(self.at(raw.a)),
+            Tag::ExportDeclaration => Kind::ExportDeclaration(self.at(raw.a)),
+            Tag::ImportAttribute => Kind::Attribute { key: self.at(raw.a), value: self.at(raw.b) },
+        }
+    }
+
+    fn label(self, index: usize) -> Option<&'t str> {
+        if index == ast::NOTHING { None } else { Some(self.name_at(index)) }
+    }
+}

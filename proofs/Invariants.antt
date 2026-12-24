@@ -599,3 +599,9 @@ text-utf8_of = record {
   loop-at = λ now. ⊤;
   loop-at-measure = λ now. now.span.end - now.at;
 }
+
+abbrev pub options-position {𝓁} : given.options-position-given {𝓁, _}
+options-position = record {
+  loop-place = λ now. ⊤;
+  loop-place-measure = λ now. length now.source - now.place;
+}

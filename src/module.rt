@@ -8,7 +8,8 @@ use crate::ast::{self, Tag};
 use crate::expression::{self, string_node};
 use crate::function::{self, bound_names};
 use crate::statement::{statement_list_item, variable_declaration};
-use crate::parser::{Context, Message, Parser, SyntaxError, advance, check_identifier, deeper, eat, expect, fail, identifier_node, is_punct, is_word, peek, progressed, semicolon, token_is_word, begin_list, bind, is_listed, name_of_token};
+use crate::error::{SyntaxError, SyntaxErrorKind};
+use crate::parser::{Context, Parser, advance, check_identifier, deeper, eat, expect, fail, identifier_node, is_punct, is_word, peek, progressed, semicolon, token_is_word, begin_list, bind, is_listed, name_of_token};
 use crate::scope;
 use crate::lexer::{Kind, Punct, Span, Token};
 use crate::names::{NO_NAME, word};
@@ -76,12 +77,12 @@ fn module_export_name(p: &mut Parser, source: &[u8]) -> Result<usize, SyntaxErro
         }
         Kind::String => {
             if !well_formed(&p.lexer.units, token.value) {
-                return fail(token.start, Message::Module);
+                return fail(token.start, SyntaxErrorKind::InvalidModuleItem);
             }
             advance(p, source)?;
             Ok(string_node(p, &token))
         }
-        _ => fail(token.start, Message::Unexpected),
+        _ => fail(token.start, SyntaxErrorKind::UnexpectedToken),
     }
 }
 
@@ -98,7 +99,7 @@ fn name_of(p: &mut Parser, index: usize) -> (u32, usize) {
 /// `from` and the module specifier, a string literal.
 fn from_clause(p: &mut Parser, source: &[u8]) -> Result<usize, SyntaxError> {
     if !is_word(p, word::FROM) {
-        return fail(p.token.start, Message::Unexpected);
+        return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
     }
     advance(p, source)?;
     specifier(p, source)
@@ -107,7 +108,7 @@ fn from_clause(p: &mut Parser, source: &[u8]) -> Result<usize, SyntaxError> {
 fn specifier(p: &mut Parser, source: &[u8]) -> Result<usize, SyntaxError> {
     let token = p.token;
     if token.kind != Kind::String {
-        return fail(token.start, Message::Unexpected);
+        return fail(token.start, SyntaxErrorKind::UnexpectedToken);
     }
     advance(p, source)?;
     Ok(string_node(p, &token))
@@ -132,16 +133,16 @@ fn attributes(p: &mut Parser, source: &[u8]) -> Result<usize, SyntaxError> {
             advance(p, source)?;
             string_node(p, &key_token)
         } else {
-            return fail(key_token.start, Message::Unexpected);
+            return fail(key_token.start, SyntaxErrorKind::UnexpectedToken);
         };
         let name = name_of_token(p, &key_token);
         if is_listed(p, name) {
-            return fail(key_token.start, Message::Module);
+            return fail(key_token.start, SyntaxErrorKind::InvalidModuleItem);
         }
         expect(p, source, Punct::Colon)?;
         let value_token = p.token;
         if value_token.kind != Kind::String {
-            return fail(value_token.start, Message::Unexpected);
+            return fail(value_token.start, SyntaxErrorKind::UnexpectedToken);
         }
         advance(p, source)?;
         let value = string_node(p, &value_token);
@@ -159,7 +160,7 @@ fn attributes(p: &mut Parser, source: &[u8]) -> Result<usize, SyntaxError> {
 fn import_binding(p: &mut Parser, source: &[u8], ctx: Context) -> Result<usize, SyntaxError> {
     let token = p.token;
     if token.kind != Kind::Identifier {
-        return fail(token.start, Message::Unexpected);
+        return fail(token.start, SyntaxErrorKind::UnexpectedToken);
     }
     check_identifier(&token, ctx, true)?;
     advance(p, source)?;
@@ -172,7 +173,7 @@ fn import_declaration(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -
     let _ = deeper(depth, p.token.start)?;
     let start = p.token.start;
     if p.token.escaped {
-        return fail(start, Message::EscapedKeyword);
+        return fail(start, SyntaxErrorKind::EscapedKeyword);
     }
     advance(p, source)?;
     let mut specifiers: Vec<usize> = Vec::new();
@@ -191,7 +192,7 @@ fn import_declaration(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -
             ast::IMPORT_DEFAULT)));
         needs_more = eat(p, source, Punct::Comma)?;
         if !needs_more && !is_word(p, word::FROM) {
-            return fail(p.token.start, Message::Unexpected);
+            return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
         }
     }
     if needs_more {
@@ -199,7 +200,7 @@ fn import_declaration(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -
             let at = p.token.start;
             advance(p, source)?;
             if !is_word(p, word::AS) {
-                return fail(p.token.start, Message::Unexpected);
+                return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
             }
             advance(p, source)?;
             let local = import_binding(p, source, ctx)?;
@@ -218,7 +219,7 @@ fn import_declaration(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -
                 } else {
                     // Without `as`, the imported name is the binding: an identifier, not a string.
                     if name_token.kind != Kind::Identifier {
-                        return fail(at, Message::Module);
+                        return fail(at, SyntaxErrorKind::InvalidModuleItem);
                     }
                     check_identifier(&name_token, ctx, true)?;
                     bind(p, name_token.name, scope::Kind::Lexical, name_token.start)?;
@@ -233,7 +234,7 @@ fn import_declaration(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -
             }
             advance(p, source)?;
         } else {
-            return fail(p.token.start, Message::Unexpected);
+            return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
         }
     }
     let module = from_clause(p, source)?;
@@ -245,7 +246,7 @@ fn import_declaration(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -
 
 /// Records an exported name, refusing one exported twice.
 fn export_name(p: &mut Parser, name: u32, at: usize) -> Result<(), SyntaxError> {
-    if p.exported.put(name) { Ok(()) } else { fail(at, Message::Module) }
+    if p.exported.put(name) { Ok(()) } else { fail(at, SyntaxErrorKind::InvalidModuleItem) }
 }
 
 /// ExportDeclaration in its forms.
@@ -258,7 +259,7 @@ fn export_declaration(
     let d = deeper(depth, p.token.start)?;
     let start = p.token.start;
     if p.token.escaped {
-        return fail(start, Message::EscapedKeyword);
+        return fail(start, SyntaxErrorKind::EscapedKeyword);
     }
     advance(p, source)?;
     if is_punct(&p.token, Punct::Star) {
@@ -312,7 +313,7 @@ fn export_declaration(
             while i < local_tokens.len() {
                 let token = local_tokens[i];
                 if token.kind != Kind::Identifier {
-                    return fail(token.start, Message::Module);
+                    return fail(token.start, SyntaxErrorKind::InvalidModuleItem);
                 }
                 check_identifier(&token, ctx, false)?;
                 p.local_exports.push((token.name, token.start));
@@ -367,7 +368,7 @@ fn export_declaration(
     } else if is_word(p, word::FUNCTION) || is_word(p, word::CLASS) || is_word(p, word::ASYNC) {
         statement_list_item(p, source, ctx, d)?
     } else {
-        return fail(p.token.start, Message::Unexpected);
+        return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
     };
     export_declared_names(p, declaration, d)?;
     Ok(p.ast.add(ast::node(Tag::ExportDeclaration, start, p.previous_end, declaration, 0, 0, 0, 0)))

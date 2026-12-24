@@ -3,14 +3,15 @@
 
 //! Declarations that clash, the exports of a module, and names in great number.
 
+use crate::error::SyntaxErrorKind;
 use crate::names::{Names, word};
-use crate::parser::{Goals, Message, parse};
+use crate::parser::{Goals, parse};
 use std::vec::Vec;
 
 const SCRIPT: Goals =
-    Goals { module: false, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false };
+    Goals { module: false, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false, depth: 3000, keeps: false };
 const MODULE: Goals =
-    Goals { module: true, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false };
+    Goals { module: true, strict: false, new_target: false, super_call: false, super_property: false, no_arguments: false, depth: 3000, keeps: false };
 
 /// Where `source` declares a name again, or None if it parses.
 #[partial]
@@ -18,7 +19,7 @@ fn clash(source: &str, goals: Goals) -> Option<usize> {
     match parse(source.as_bytes(), goals, &[]) {
         Ok(_) => None,
         Err(error) => {
-            assert!(error.message == Message::Redeclaration);
+            assert!(error.kind == SyntaxErrorKind::Redeclaration);
             Some(error.at)
         }
     }
@@ -116,7 +117,7 @@ fn section_16_2_1_names_of_a_module() {
     agrees(&["export {x}; let x;", "export {x as y}; import x from 'z';", "export {x}; { var x; }", "export {x} from 'y';"], MODULE);
     for (source, at) in [("export {x};", 8), ("export {x as y}; { let x; }", 8), ("export {x}; (function () { var x; });", 8)] {
         let error = parse(source.as_bytes(), MODULE, &[]).err().unwrap();
-        assert!(error.message == Message::UndeclaredExport && error.at == at);
+        assert!(error.kind == SyntaxErrorKind::UndeclaredExport && error.at == at);
     }
 }
 
@@ -132,7 +133,7 @@ fn labels_of_a_loop_go_through_other_labels() {
     }
     source.push_str("for (;;) continue a0;");
     assert!(parse(source.as_bytes(), SCRIPT, &[]).is_ok());
-    assert!(parse(b"a: { b: for (;;) continue a; }", SCRIPT, &[]).err().unwrap().message == Message::Jump);
+    assert!(parse(b"a: { b: for (;;) continue a; }", SCRIPT, &[]).err().unwrap().kind == SyntaxErrorKind::InvalidJump);
 }
 
 #[test]

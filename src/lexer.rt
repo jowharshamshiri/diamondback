@@ -15,12 +15,13 @@
 //! | `text` | UTF-8 decoding and UTF-16 encoding |
 //! | `scan` | numeric, string, template and regular expression literals |
 
+use crate::error::{SyntaxError, SyntaxErrorKind};
 use crate::names::{NO_NAME, Names};
 use crate::{characters, scan, text};
 use std::vec::Vec;
 
-/// The most bytes of source that the lexer takes, 2^30: more than §11's 16 MiB of source.
-pub(crate) const MAX_SOURCE: usize = 1 << 30;
+/// The most bytes that a source may have, 2^30.
+pub const MAX_SOURCE: usize = 1 << 30;
 
 /// A range of a token's value: of `Lexer::units` or the source, by the token's kind.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -142,39 +143,46 @@ pub(crate) struct Token {
     pub(crate) radix: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Problem {
-    /// Source that is not well-formed UTF-8, or larger than `MAX_SOURCE`.
-    Encoding,
-    /// A code point that begins no token.
-    UnexpectedCharacter,
-    UnterminatedComment,
-    UnterminatedString,
-    UnterminatedTemplate,
-    UnterminatedRegExp,
-    /// An escape sequence that is not valid where it is.
-    InvalidEscape,
-    /// A numeric literal that its grammar does not allow, separators included.
-    InvalidNumber,
-    /// An identifier start or a digit right after a numeric literal.
-    IdentifierAfterNumber,
-    /// Regular expression flags written with an escape.
-    EscapedFlags,
-    /// A position past the end of the source, or a template continued where no `}` is.
-    Position,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Error {
-    pub(crate) at: usize,
-    pub(crate) problem: Problem,
-}
-
 /// Whether `/` begins a regular expression (an operand is expected) or is division.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Goal {
     Div,
     RegExp,
+}
+
+/// A comment of a source. `Options::keep_tokens` keeps them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Comment {
+    start: usize,
+    end: usize,
+    is_block: bool,
+}
+
+impl Comment {
+    pub fn start(self) -> usize {
+        self.start
+    }
+
+    pub fn end(self) -> usize {
+        self.end
+    }
+
+    /// Whether it is `/* … */`. The others go up to the end of their line: `// …`, `#! …` at the start of the source, and
+    /// `<!-- …` and `--> …` in a script.
+    pub fn is_block(self) -> bool {
+        self.is_block
+    }
+}
+
+/// Keeps a comment, unless it has been read before: the parser reads some tokens twice.
+fn keep(lexer: &mut Lexer, start: usize, end: usize, is_block: bool) {
+    let is_new = match lexer.comments.last() {
+        Some(last) => last.end <= start,
+        None => true,
+    };
+    if lexer.keeps && is_new {
+        lexer.comments.push(Comment { start, end, is_block });
+    }
 }
 
 #[derive(Drop)]
@@ -187,16 +195,19 @@ pub(crate) struct Lexer {
     pub(crate) units: Vec<u16>,
     /// The names so far.
     pub(crate) names: Names,
+    /// Whether comments are kept, and those so far.
+    pub(crate) keeps: bool,
+    pub(crate) comments: Vec<Comment>,
 }
 
 impl Lexer {
     pub(crate) fn new(module: bool) -> Lexer {
-        Lexer { at: 0, module, units: Vec::new(), names: Names::new() }
+        Lexer { at: 0, module, units: Vec::new(), names: Names::new(), keeps: false, comments: Vec::new() }
     }
 }
 
-pub(crate) fn error(at: usize, problem: Problem) -> Error {
-    Error { at, problem }
+pub(crate) fn error(at: usize, kind: SyntaxErrorKind) -> SyntaxError {
+    SyntaxError { at, kind }
 }
 
 pub(crate) fn token(kind: Kind, start: usize, end: usize, newline_before: bool) -> Token {
@@ -265,13 +276,13 @@ pub(crate) fn is_identifier_part(c: u32) -> bool {
 }
 
 /// Skips to the line terminator that ends a single-line comment, or the end. Returns where it stops.
-fn skip_line(source: &[u8], from: usize) -> Result<usize, Error>
+fn skip_line(source: &[u8], from: usize) -> Result<usize, SyntaxError>
     requires { specs.fits source.now from }
     ensures { (n : ℕ) → result ≡ Ok n → specs.fits source.now n × (from ≤ n) }
 {
     let mut at = from;
     while at < source.len() {
-        let Some((c, length)) = text::decode(source, at) else { return Err(error(at, Problem::Encoding)) };
+        let Some((c, length)) = text::decode(source, at) else { return Err(error(at, SyntaxErrorKind::InvalidUtf8)) };
         if is_line_terminator(c) {
             return Ok(at);
         }
@@ -282,7 +293,7 @@ fn skip_line(source: &[u8], from: usize) -> Result<usize, Error>
 
 /// Skips white space, line terminators and comments from `lexer.at`, which is within the source. Returns whether
 /// a line terminator was among them.
-fn skip_trivia(lexer: &mut Lexer, source: &[u8]) -> Result<bool, Error>
+fn skip_trivia(lexer: &mut Lexer, source: &[u8]) -> Result<bool, SyntaxError>
     requires { specs.fits source.now lexer.old.at }
     ensures { (b : Bool) → result ≡ Ok b → specs.fits source.now lexer.new.at }
 {
@@ -293,9 +304,10 @@ fn skip_trivia(lexer: &mut Lexer, source: &[u8]) -> Result<bool, Error>
     let mut line_start = at == 0;
     if at == 0 && byte(source, 0) == b'#' && peek(source, 0, 1) == b'!' {
         at = skip_line(source, if source.len() >= 2 { 2 } else { source.len() })?;
+        keep(lexer, 0, at, false);
     }
     while at < source.len() {
-        let Some((c, length)) = text::decode(source, at) else { return Err(error(at, Problem::Encoding)) };
+        let Some((c, length)) = text::decode(source, at) else { return Err(error(at, SyntaxErrorKind::InvalidUtf8)) };
         let second = peek(source, at, 1);
         if is_line_terminator(c) {
             newline = true;
@@ -304,14 +316,16 @@ fn skip_trivia(lexer: &mut Lexer, source: &[u8]) -> Result<bool, Error>
         } else if is_white_space(c) {
             at += length;
         } else if c == 0x2f && second == b'/' {
+            let open = at;
             at = skip_line(source, at + 2)?;
+            keep(lexer, open, at, false);
         } else if c == 0x2f && second == b'*' {
             let open = at;
             at += 2;
             let mut closed = false;
             while at < source.len() && !closed {
                 let Some((inner, inner_length)) = text::decode(source, at) else {
-                    return Err(error(at, Problem::Encoding))
+                    return Err(error(at, SyntaxErrorKind::InvalidUtf8))
                 };
                 if inner == 0x2a && peek(source, at, 1) == b'/' {
                     closed = true;
@@ -325,14 +339,19 @@ fn skip_trivia(lexer: &mut Lexer, source: &[u8]) -> Result<bool, Error>
                 }
             }
             if !closed {
-                return Err(error(open, Problem::UnterminatedComment));
+                return Err(error(open, SyntaxErrorKind::UnterminatedComment));
             }
+            keep(lexer, open, at, true);
         } else if !lexer.module && c == 0x3c && second == b'!' && peek(source, at, 2) == b'-'
             && peek(source, at, 3) == b'-'
         {
+            let open = at;
             at = skip_line(source, at + 4)?;
+            keep(lexer, open, at, false);
         } else if !lexer.module && line_start && c == 0x2d && second == b'-' && peek(source, at, 2) == b'>' {
+            let open = at;
             at = skip_line(source, at + 3)?;
+            keep(lexer, open, at, false);
         } else {
             lexer.at = at;
             return Ok(newline);
@@ -361,7 +380,7 @@ struct Name {
 }
 
 /// Reads an IdentifierName from `from`: its start, then its parts. None if no identifier starts there.
-fn identifier(source: &[u8], from: usize, names: &mut Names) -> Result<Option<Name>, Error>
+fn identifier(source: &[u8], from: usize, names: &mut Names) -> Result<Option<Name>, SyntaxError>
     requires { specs.fits source.now from }
     ensures { (n : _) → result ≡ Ok (Some n) → specs.fits source.now n.end }
 {
@@ -386,23 +405,23 @@ fn identifier(source: &[u8], from: usize, names: &mut Names) -> Result<Option<Na
         let backslash = byte(source, at) == b'\\';
         let (c, next) = if backslash {
             if peek(source, at, 1) != b'u' {
-                return Err(error(at, Problem::InvalidEscape));
+                return Err(error(at, SyntaxErrorKind::InvalidEscape));
             }
             match scan::unicode_escape(source, at + 2) {
                 Some((value, after)) => (value, after),
-                None => return Err(error(at, Problem::InvalidEscape)),
+                None => return Err(error(at, SyntaxErrorKind::InvalidEscape)),
             }
         } else {
             match text::decode(source, at) {
                 Some((value, length)) => (value, at + length),
-                None => return Err(error(at, Problem::Encoding)),
+                None => return Err(error(at, SyntaxErrorKind::InvalidUtf8)),
             }
         };
         let fits = if first { is_identifier_start(c) } else { is_identifier_part(c) };
         if !fits {
             if backslash {
                 // An escape must stand for a code point that the identifier may hold there.
-                return Err(error(at, Problem::InvalidEscape));
+                return Err(error(at, SyntaxErrorKind::InvalidEscape));
             }
             break;
         }
@@ -548,12 +567,12 @@ fn punctuator(source: &[u8], at: usize, goal: Goal) -> Option<(Punct, usize)>
 }
 
 /// The next token from `lexer.at`, for the goal that the parser expects, and moves past it.
-pub(crate) fn next(lexer: &mut Lexer, source: &[u8], goal: Goal) -> Result<Token, Error> {
+pub(crate) fn next(lexer: &mut Lexer, source: &[u8], goal: Goal) -> Result<Token, SyntaxError> {
     if source.len() > MAX_SOURCE {
-        return Err(error(0, Problem::Encoding));
+        return Err(error(0, SyntaxErrorKind::TooLong));
     }
     if lexer.at > source.len() {
-        return Err(error(lexer.at, Problem::Position));
+        return Err(error(lexer.at, SyntaxErrorKind::UnexpectedToken));
     }
     let newline = skip_trivia(lexer, source)?;
     let start = lexer.at;
@@ -578,7 +597,7 @@ pub(crate) fn next(lexer: &mut Lexer, source: &[u8], goal: Goal) -> Result<Token
                 found.name = name.number;
                 found
             }
-            None => return Err(error(start, Problem::UnexpectedCharacter)),
+            None => return Err(error(start, SyntaxErrorKind::UnexpectedCharacter)),
         }
     } else if let Some((punct, length)) = punctuator(source, start, goal) {
         token(Kind::Punct(punct), start, start + length, newline)
@@ -590,7 +609,7 @@ pub(crate) fn next(lexer: &mut Lexer, source: &[u8], goal: Goal) -> Result<Token
                 found.name = name.number;
                 found
             }
-            None => return Err(error(start, Problem::UnexpectedCharacter)),
+            None => return Err(error(start, SyntaxErrorKind::UnexpectedCharacter)),
         }
     };
     lexer.at = found.end;
@@ -599,12 +618,12 @@ pub(crate) fn next(lexer: &mut Lexer, source: &[u8], goal: Goal) -> Result<Token
 
 /// Continues a template after the `}` at `brace` that closes a substitution: the TemplateMiddle or TemplateTail
 /// that starts there, and moves past it.
-pub(crate) fn template_continue(lexer: &mut Lexer, source: &[u8], brace: usize) -> Result<Token, Error> {
+pub(crate) fn template_continue(lexer: &mut Lexer, source: &[u8], brace: usize) -> Result<Token, SyntaxError> {
     if source.len() > MAX_SOURCE {
-        return Err(error(0, Problem::Encoding));
+        return Err(error(0, SyntaxErrorKind::TooLong));
     }
     if brace >= source.len() || byte(source, brace) != b'}' {
-        return Err(error(brace, Problem::Position));
+        return Err(error(brace, SyntaxErrorKind::UnexpectedToken));
     }
     let found = scan::template(lexer, source, brace + 1, brace, false)?;
     lexer.at = found.end;

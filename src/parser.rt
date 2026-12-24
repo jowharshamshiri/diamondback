@@ -20,93 +20,19 @@
 //! | `module` | imports and exports |
 
 use crate::ast::{self, Ast, Node, Tag};
+use crate::error::{SyntaxError, SyntaxErrorKind};
 use crate::names::{NO_NAME, Names, word};
 use crate::scope::{self, Scopes};
+use crate::tree::Tree;
 use crate::{function, module, statement, text};
 use crate::lexer::{Goal, Kind, Lexer, Punct, Span, Token};
 use std::vec::Vec;
 
-/// The most nested calls of the parser: a SyntaxError beyond it.
-pub(crate) const MAX_DEPTH: u32 = 3000;
+/// The most steps of the grammar that may nest: a level of parentheses takes eight, and a level of blocks three.
+pub const MAX_DEPTH: u32 = 3000;
 
-/// Why source text is not a Script or a Module.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Message {
-    /// A lexical error.
-    Lexical(crate::lexer::Problem),
-    /// A token that the grammar does not allow where it is.
-    Unexpected,
-    /// Nesting deeper than `MAX_DEPTH`.
-    TooDeep,
-    /// A reserved word, or a word that strict code reserves, used as a name.
-    ReservedWord,
-    /// An escaped keyword (§12.7.2).
-    EscapedKeyword,
-    /// An assignment or update to something that is not a valid target, or a pattern that is not valid.
-    InvalidTarget,
-    /// `eval` or `arguments` bound or assigned in strict code.
-    StrictEvalOrArguments,
-    /// A legacy octal or non-octal decimal literal or escape in strict code or a template.
-    StrictOctal,
-    /// `delete` of an identifier in strict code.
-    StrictDelete,
-    /// `with` in strict code.
-    StrictWith,
-    /// A parameter name twice where that is not allowed.
-    DuplicateParameter,
-    /// "use strict" in a function whose parameters are not simple.
-    StrictNonSimpleParameters,
-    /// `yield` or `await` where the context forbids it, including arrow parameters and defaults.
-    YieldOrAwait,
-    /// `return` outside a function.
-    Return,
-    /// `break` or `continue` without a target, or with a label that does not name one.
-    Jump,
-    /// A label declared twice in a nest of labels.
-    DuplicateLabel,
-    /// `super` where it is not allowed.
-    Super,
-    /// `new.target` outside a function.
-    NewTarget,
-    /// `import.meta` outside a module.
-    ImportMeta,
-    /// A class body's own errors: two constructors, a special constructor, a static `prototype`, `#constructor`,
-    /// a private name declared twice.
-    Class,
-    /// A private name that no enclosing class declares.
-    UndeclaredPrivateName,
-    /// `arguments` in a class field initializer or static block.
-    Arguments,
-    /// A `??` mixed with `||` or `&&` without parentheses, or a unary operator before `**`.
-    Mixing,
-    /// An initializer where only a pattern may have one (`({a = 1})`), or a declaration without one that needs it.
-    Initializer,
-    /// An import or export that its rules forbid.
-    Module,
-    /// A label, a `let` or a lexical declaration where a single statement must stand.
-    Declaration,
-    /// A newline where the grammar forbids one.
-    LineTerminator,
-    /// A regular expression whose pattern or flags are not valid.
-    RegExp,
-    /// A template's invalid escape outside a tagged template.
-    TemplateEscape,
-    /// A rest element that is not last, or has an initializer.
-    Rest,
-    /// A name declared where another declaration of it stands that does not allow it.
-    Redeclaration,
-    /// A module's export of a name that it does not declare.
-    UndeclaredExport,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SyntaxError {
-    pub(crate) at: usize,
-    pub(crate) message: Message,
-}
-
-pub(crate) fn fail<T>(at: usize, message: Message) -> Result<T, SyntaxError> {
-    Err(SyntaxError { at, message })
+pub(crate) fn fail<T>(at: usize, kind: SyntaxErrorKind) -> Result<T, SyntaxError> {
+    Err(SyntaxError { at, kind })
 }
 
 /// The grammar's parameters and the context that early errors read, passed down by value.
@@ -145,6 +71,8 @@ pub(crate) struct Goals {
     pub(crate) super_call: bool,
     pub(crate) super_property: bool,
     pub(crate) no_arguments: bool,
+    pub(crate) depth: u32,
+    pub(crate) keeps: bool,
 }
 
 /// A label that is open around the statement being read.
@@ -175,6 +103,60 @@ pub(crate) struct PrivateUse {
     pub(crate) at: usize,
     /// The depth of class bodies around the use: it must be declared in one of them.
     pub(crate) class_depth: usize,
+}
+
+/// What a token is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenKind {
+    /// A name or a word such as `if`.
+    Name,
+    /// `#` and a name.
+    PrivateName,
+    Punctuator,
+    Number,
+    BigInt,
+    String,
+    /// A template, or a part of one: up to `${`, from `}` to `${`, or from `}` on.
+    Template,
+    RegExp,
+}
+
+/// A token of a source. `Options::keep_tokens` keeps them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lexeme {
+    kind: TokenKind,
+    start: usize,
+    end: usize,
+}
+
+impl Lexeme {
+    pub fn kind(self) -> TokenKind {
+        self.kind
+    }
+
+    pub fn start(self) -> usize {
+        self.start
+    }
+
+    pub fn end(self) -> usize {
+        self.end
+    }
+}
+
+/// Keeps `p.token`, which the parser moves past.
+fn keep(p: &mut Parser) {
+    let kind = match p.token.kind {
+        Kind::Identifier => TokenKind::Name,
+        Kind::PrivateName => TokenKind::PrivateName,
+        Kind::Punct(_) => TokenKind::Punctuator,
+        Kind::Number => TokenKind::Number,
+        Kind::BigInt => TokenKind::BigInt,
+        Kind::String => TokenKind::String,
+        Kind::NoSubstitutionTemplate | Kind::TemplateHead | Kind::TemplateMiddle | Kind::TemplateTail => TokenKind::Template,
+        Kind::RegExp => TokenKind::RegExp,
+        Kind::End => return,
+    };
+    p.tokens.push(Lexeme { kind, start: p.token.start, end: p.token.end });
 }
 
 /// Names with a mark.
@@ -213,6 +195,8 @@ pub(crate) struct Parser {
     pub(crate) lexer: Lexer,
     pub(crate) ast: Ast,
     pub(crate) token: Token,
+    /// The tokens so far, if they are kept.
+    pub(crate) tokens: Vec<Lexeme>,
     /// The end of the token before `token`.
     pub(crate) previous_end: usize,
     pub(crate) labels: Vec<Label>,
@@ -263,6 +247,7 @@ impl Parser {
                 number: 0,
                 radix: 10,
             },
+            tokens: Vec::new(),
             previous_end: 0,
             labels: Vec::new(),
             private_names: Vec::new(),
@@ -287,13 +272,9 @@ pub(crate) fn deeper(depth: u32, at: usize) -> Result<u32, SyntaxError>
     ensures { (d : ℕ) → result ≡ Ok d → d < depth }
 {
     if depth == 0 {
-        return Err(SyntaxError { at, message: Message::TooDeep });
+        return Err(SyntaxError { at, kind: SyntaxErrorKind::TooDeep });
     }
     Ok(depth - 1)
-}
-
-fn lexical(error: crate::lexer::Error) -> SyntaxError {
-    SyntaxError { at: error.at, message: Message::Lexical(error.problem) }
 }
 
 /// Fails unless reading has moved the current token forward from the one that started at `before`, and kept it
@@ -304,20 +285,23 @@ pub(crate) fn progressed(p: &Parser, source: &[u8], before: usize) -> Result<(),
     ensures { (u : ⊤) → result ≡ Ok u → (before < p.now.token.start) × (p.now.token.start ≤ length source.now) }
 {
     if p.token.start <= before || p.token.start > source.len() {
-        return Err(SyntaxError { at: p.token.start, message: Message::Unexpected });
+        return Err(SyntaxError { at: p.token.start, kind: SyntaxErrorKind::UnexpectedToken });
     }
     Ok(())
 }
 
 /// Reads the next token, with the Div goal, into `p.token`.
 pub(crate) fn advance(p: &mut Parser, source: &[u8]) -> Result<(), SyntaxError> {
+    if p.lexer.keeps {
+        keep(p);
+    }
     p.previous_end = p.token.end;
     match crate::lexer::next(&mut p.lexer, source, Goal::Div) {
         Ok(token) => {
             p.token = token;
             Ok(())
         }
-        Err(error) => Err(lexical(error)),
+        Err(error) => Err(error),
     }
 }
 
@@ -332,7 +316,7 @@ pub(crate) fn relex_regexp(p: &mut Parser, source: &[u8]) -> Result<(), SyntaxEr
             p.token.newline_before = newline;
             Ok(())
         }
-        Err(error) => Err(lexical(error)),
+        Err(error) => Err(error),
     }
 }
 
@@ -344,7 +328,7 @@ pub(crate) fn continue_template(p: &mut Parser, source: &[u8]) -> Result<(), Syn
             p.token = token;
             Ok(())
         }
-        Err(error) => Err(lexical(error)),
+        Err(error) => Err(error),
     }
 }
 
@@ -356,7 +340,7 @@ pub(crate) fn peek(p: &mut Parser, source: &[u8]) -> Result<Token, SyntaxError> 
     p.lexer.at = at;
     match found {
         Ok(token) => Ok(token),
-        Err(error) => Err(lexical(error)),
+        Err(error) => Err(error),
     }
 }
 
@@ -434,18 +418,18 @@ pub(crate) fn is_listed(p: &mut Parser, name: u32) -> bool {
 
 /// Binds `name`, which stands at `at`, in the innermost scope.
 pub(crate) fn bind(p: &mut Parser, name: u32, kind: scope::Kind, at: usize) -> Result<(), SyntaxError> {
-    if p.scopes.bind(name, kind) { Ok(()) } else { fail(at, Message::Redeclaration) }
+    if p.scopes.bind(name, kind) { Ok(()) } else { fail(at, SyntaxErrorKind::Redeclaration) }
 }
 
 /// Declares `name`, which stands at `at`, as a `var`.
 pub(crate) fn declare_var(p: &mut Parser, name: u32, at: usize) -> Result<(), SyntaxError> {
-    if p.scopes.declare_var(name) { Ok(()) } else { fail(at, Message::Redeclaration) }
+    if p.scopes.declare_var(name) { Ok(()) } else { fail(at, SyntaxErrorKind::Redeclaration) }
 }
 
 /// Requires `p.token` to be `punct`, and reads past it.
 pub(crate) fn expect(p: &mut Parser, source: &[u8], punct: Punct) -> Result<(), SyntaxError> {
     if !is_punct(&p.token, punct) {
-        return fail(p.token.start, Message::Unexpected);
+        return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
     }
     advance(p, source)
 }
@@ -468,7 +452,7 @@ pub(crate) fn semicolon(p: &mut Parser, source: &[u8]) -> Result<(), SyntaxError
     if is_punct(&p.token, Punct::RightBrace) || p.token.kind == Kind::End || p.token.newline_before {
         return Ok(());
     }
-    fail(p.token.start, Message::Unexpected)
+    fail(p.token.start, SyntaxErrorKind::UnexpectedToken)
 }
 
 /// Whether `name` is a ReservedWord other than `await` and `yield`.
@@ -487,24 +471,24 @@ pub(crate) fn check_identifier(token: &Token, ctx: Context, binding: bool) -> Re
     let name = token.name;
     if is_reserved(name) {
         if token.escaped {
-            return fail(token.start, Message::EscapedKeyword);
+            return fail(token.start, SyntaxErrorKind::EscapedKeyword);
         }
-        return fail(token.start, Message::ReservedWord);
+        return fail(token.start, SyntaxErrorKind::ReservedWord);
     }
     if ctx.strict && is_strict_reserved(name) {
-        return fail(token.start, Message::ReservedWord);
+        return fail(token.start, SyntaxErrorKind::ReservedWord);
     }
     if name == word::YIELD && (ctx.yield_expression || ctx.strict) {
-        return fail(token.start, Message::YieldOrAwait);
+        return fail(token.start, SyntaxErrorKind::YieldOrAwait);
     }
     if name == word::AWAIT && (ctx.await_expression || ctx.module || ctx.static_block) {
-        return fail(token.start, Message::YieldOrAwait);
+        return fail(token.start, SyntaxErrorKind::YieldOrAwait);
     }
     if name == word::ARGUMENTS && ctx.no_arguments && !binding {
-        return fail(token.start, Message::Arguments);
+        return fail(token.start, SyntaxErrorKind::UnexpectedArguments);
     }
     if binding && ctx.strict && (name == word::EVAL || name == word::ARGUMENTS) {
-        return fail(token.start, Message::StrictEvalOrArguments);
+        return fail(token.start, SyntaxErrorKind::StrictEvalOrArguments);
     }
     Ok(())
 }
@@ -523,21 +507,20 @@ pub(crate) fn identifier_node(p: &mut Parser, token: &Token) -> usize {
     ))
 }
 
-/// The result of parsing: the tree, its root, and the lexer that holds the names and values it spans.
-#[derive(Drop)]
-pub(crate) struct Parsed {
-    pub(crate) ast: Ast,
-    pub(crate) root: usize,
-    pub(crate) units: Vec<u16>,
-    pub(crate) names: Names,
+/// The tree that `p` has read, whose root is `root`.
+pub(crate) fn finish(p: Parser, root: usize) -> Tree {
+    let Parser { lexer, ast, tokens, .. } = p;
+    let Lexer { units, names, comments, .. } = lexer;
+    Tree { ast, root, units, names, tokens, comments }
 }
 
 /// Parses `source` as a Script (`goals.module` false) or a Module.
-pub(crate) fn parse(source: &[u8], goals: Goals, outer_private: &[Vec<u8>]) -> Result<Parsed, SyntaxError> {
+pub(crate) fn parse(source: &[u8], goals: Goals, outer_private: &[Vec<u8>]) -> Result<Tree, SyntaxError> {
     if source.len() > crate::lexer::MAX_SOURCE {
-        return fail(0, Message::Lexical(crate::lexer::Problem::Encoding));
+        return fail(0, SyntaxErrorKind::TooLong);
     }
     let mut p = Parser::new(goals.module);
+    p.lexer.keeps = goals.keeps;
     for name in outer_private {
         let number = p.lexer.names.number(name);
         p.outer_private.put(number);
@@ -561,23 +544,22 @@ pub(crate) fn parse(source: &[u8], goals: Goals, outer_private: &[Vec<u8>]) -> R
     };
     p.scopes.open(true);
     let root = if goals.module {
-        module::module_body(&mut p, source, ctx, MAX_DEPTH)?
+        module::module_body(&mut p, source, ctx, goals.depth)?
     } else {
-        statement::script_body(&mut p, source, ctx, MAX_DEPTH)?
+        statement::script_body(&mut p, source, ctx, goals.depth)?
     };
     if p.token.kind != Kind::End {
-        return fail(p.token.start, Message::Unexpected);
+        return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
     }
     if let Some(unresolved) = p.private_uses.get(0) {
-        return fail(unresolved.at, Message::UndeclaredPrivateName);
+        return fail(unresolved.at, SyntaxErrorKind::UndeclaredPrivateName);
     }
     for &(name, at) in &p.local_exports {
         if !p.scopes.declares(name) {
-            return fail(at, Message::UndeclaredExport);
+            return fail(at, SyntaxErrorKind::UndeclaredExport);
         }
     }
-    let Parser { lexer, ast, .. } = p;
-    Ok(Parsed { ast, root, units: lexer.units, names: lexer.names })
+    Ok(finish(p, root))
 }
 
 /// Parses the parameters and the body of a dynamic function (CreateDynamicFunction, §20.2.1.1.1): each must parse
@@ -590,9 +572,11 @@ pub(crate) fn parse_dynamic_function(
     body_start: usize,
     body_end: usize,
     kind: u32,
-) -> Result<Parsed, SyntaxError> {
+    depth: u32,
+    keeps: bool,
+) -> Result<Tree, SyntaxError> {
     if source.len() > crate::lexer::MAX_SOURCE {
-        return fail(0, Message::Lexical(crate::lexer::Problem::Encoding));
+        return fail(0, SyntaxErrorKind::TooLong);
     }
-    function::dynamic_function(source, parameters_start, parameters_end, body_start, body_end, kind)
+    function::dynamic_function(source, parameters_start, parameters_end, body_start, body_end, kind, depth, keeps)
 }

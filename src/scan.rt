@@ -6,7 +6,8 @@
 //! and gives back positions within it.
 
 use crate::{numbers, text};
-use crate::lexer::{Error, Kind, Lexer, Problem, Span, Token, byte, error, is_identifier_part, is_identifier_start,
+use crate::error::{SyntaxError, SyntaxErrorKind};
+use crate::lexer::{Kind, Lexer, Span, Token, byte, error, is_identifier_part, is_identifier_start,
     is_line_terminator, peek, token};
 use std::vec::Vec;
 
@@ -70,7 +71,7 @@ pub(crate) fn unicode_escape(source: &[u8], from: usize) -> Option<(u32, usize)>
 
 /// Appends the digits of `radix` from `from` to `out`, without the separators between them. Returns where they end
 /// (`from` if there is none), or an error for a separator that is not between two digits.
-fn digit_run(source: &[u8], from: usize, radix: u32, out: &mut Vec<u8>) -> Result<usize, Error>
+fn digit_run(source: &[u8], from: usize, radix: u32, out: &mut Vec<u8>) -> Result<usize, SyntaxError>
     requires { specs.fits source.now from }
     ensures { (n : ℕ) → result ≡ Ok n → (from ≤ n) × specs.fits source.now n × (length out.old ≤ length out.new) }
 {
@@ -79,7 +80,7 @@ fn digit_run(source: &[u8], from: usize, radix: u32, out: &mut Vec<u8>) -> Resul
         let b = byte(source, at);
         if b == b'_' {
             if at == from || !is_digit(peek(source, at, 1), radix) {
-                return Err(error(at, Problem::InvalidNumber));
+                return Err(error(at, SyntaxErrorKind::InvalidNumber));
             }
         } else if is_digit(b, radix) {
             out.push(b);
@@ -92,7 +93,7 @@ fn digit_run(source: &[u8], from: usize, radix: u32, out: &mut Vec<u8>) -> Resul
 }
 
 /// A NumericLiteral or a BigInt literal at `start`, which is a digit, or `.` before a digit.
-pub(crate) fn number(lexer: &mut Lexer, source: &[u8], start: usize, newline: bool) -> Result<Token, Error>
+pub(crate) fn number(lexer: &mut Lexer, source: &[u8], start: usize, newline: bool) -> Result<Token, SyntaxError>
     requires { specs.fits source.now start × (start < length source.now) }
 {
     let mut digits: Vec<u8> = Vec::new();
@@ -113,7 +114,7 @@ pub(crate) fn number(lexer: &mut Lexer, source: &[u8], start: usize, newline: bo
         let bits = if radix == 16 { 4 } else if radix == 8 { 3 } else { 1 };
         at = digit_run(source, start + 2, radix, &mut digits)?;
         if at == start + 2 {
-            return Err(error(start, Problem::InvalidNumber));
+            return Err(error(start, SyntaxErrorKind::InvalidNumber));
         }
         if byte(source, at) == b'n' {
             found.kind = Kind::BigInt;
@@ -148,19 +149,19 @@ pub(crate) fn number(lexer: &mut Lexer, source: &[u8], start: usize, newline: bo
             at = end;
         }
         if byte(source, at) == b'_' || byte(source, at) == b'n' {
-            return Err(error(at, Problem::InvalidNumber));
+            return Err(error(at, SyntaxErrorKind::InvalidNumber));
         }
     } else {
         if first == b'0' && second == b'_' {
             // A separator may not follow a leading 0.
-            return Err(error(start, Problem::InvalidNumber));
+            return Err(error(start, SyntaxErrorKind::InvalidNumber));
         }
         at = digit_run(source, start, 10, &mut digits)?;
         let integer_digits = digits.len();
         if byte(source, at) == b'n' && at > start {
             // A BigInt: an integer without a leading zero, or 0 itself.
             if integer_digits > 1 && first == b'0' {
-                return Err(error(start, Problem::InvalidNumber));
+                return Err(error(start, SyntaxErrorKind::InvalidNumber));
             }
             found.kind = Kind::BigInt;
             found.radix = 10;
@@ -171,7 +172,7 @@ pub(crate) fn number(lexer: &mut Lexer, source: &[u8], start: usize, newline: bo
             found.number = bits;
             at = end;
             if byte(source, at) == b'n' {
-                return Err(error(at, Problem::InvalidNumber));
+                return Err(error(at, SyntaxErrorKind::InvalidNumber));
             }
         }
     }
@@ -179,15 +180,15 @@ pub(crate) fn number(lexer: &mut Lexer, source: &[u8], start: usize, newline: bo
     if at < source.len() {
         let after = byte(source, at);
         if after == b'\\' || (after >= b'0' && after <= b'9') {
-            return Err(error(at, Problem::IdentifierAfterNumber));
+            return Err(error(at, SyntaxErrorKind::IdentifierAfterNumber));
         }
         match text::decode(source, at) {
             Some((c, _)) => {
                 if is_identifier_start(c) {
-                    return Err(error(at, Problem::IdentifierAfterNumber));
+                    return Err(error(at, SyntaxErrorKind::IdentifierAfterNumber));
                 }
             }
-            None => return Err(error(at, Problem::Encoding)),
+            None => return Err(error(at, SyntaxErrorKind::InvalidUtf8)),
         }
     }
     found.end = at;
@@ -196,14 +197,14 @@ pub(crate) fn number(lexer: &mut Lexer, source: &[u8], start: usize, newline: bo
 
 /// The rest of a decimal literal after its integer digits (which `text` holds), from `from`: `.` and fraction digits,
 /// then `e` or `E`, a sign and exponent digits. Returns the double's bits and where the literal ends.
-fn fraction_and_exponent(source: &[u8], from: usize, text: &mut Vec<u8>) -> Result<(u64, usize), Error>
+fn fraction_and_exponent(source: &[u8], from: usize, text: &mut Vec<u8>) -> Result<(u64, usize), SyntaxError>
     requires { specs.fits source.now from }
     ensures { (bits n : ℕ) → result ≡ Ok (bits , n) → specs.fits source.now n }
 {
     let mut at = from;
     if byte(source, at) == b'.' {
         if peek(source, at, 1) == b'_' {
-            return Err(error(at, Problem::InvalidNumber));
+            return Err(error(at, SyntaxErrorKind::InvalidNumber));
         }
         text.push(b'.');
         at = digit_run(source, at + 1, 10, text)?;
@@ -219,22 +220,22 @@ fn fraction_and_exponent(source: &[u8], from: usize, text: &mut Vec<u8>) -> Resu
         }
         let end = digit_run(source, digits_at, 10, text)?;
         if end == digits_at {
-            return Err(error(at, Problem::InvalidNumber));
+            return Err(error(at, SyntaxErrorKind::InvalidNumber));
         }
         at = end;
     }
     match numbers::decimal(text) {
         Some(value) => Ok((value.to_bits(), at)),
-        None => Err(error(from, Problem::InvalidNumber)),
+        None => Err(error(from, SyntaxErrorKind::InvalidNumber)),
     }
 }
 
 /// Appends the code point `c` to `units`, or fails at `at`.
-fn push(units: &mut Vec<u16>, c: u32, at: usize) -> Result<(), Error> {
+fn push(units: &mut Vec<u16>, c: u32, at: usize) -> Result<(), SyntaxError> {
     if text::push_code_point(units, c) {
         Ok(())
     } else {
-        Err(error(at, Problem::InvalidEscape))
+        Err(error(at, SyntaxErrorKind::InvalidEscape))
     }
 }
 
@@ -270,7 +271,7 @@ fn single_escape(c: u32) -> Option<u16> {
 }
 
 /// A StringLiteral whose quote is at `start`.
-pub(crate) fn string(lexer: &mut Lexer, source: &[u8], start: usize, newline: bool) -> Result<Token, Error>
+pub(crate) fn string(lexer: &mut Lexer, source: &[u8], start: usize, newline: bool) -> Result<Token, SyntaxError>
     requires { specs.fits source.now start × (start < length source.now) }
 {
     let quote = byte(source, start) as u32;
@@ -278,14 +279,14 @@ pub(crate) fn string(lexer: &mut Lexer, source: &[u8], start: usize, newline: bo
     let mut found = token(Kind::String, start, start, newline);
     let mut at = start + 1;
     while at < source.len() {
-        let Some((c, length)) = text::decode(source, at) else { return Err(error(at, Problem::Encoding)) };
+        let Some((c, length)) = text::decode(source, at) else { return Err(error(at, SyntaxErrorKind::InvalidUtf8)) };
         if c == quote {
             found.end = at + 1;
             found.value = Span { start: value_start, end: lexer.units.len() };
             return Ok(found);
         }
         if c == 0x0a || c == 0x0d {
-            return Err(error(start, Problem::UnterminatedString));
+            return Err(error(start, SyntaxErrorKind::UnterminatedString));
         }
         if c != 0x5c {
             push(&mut lexer.units, c, at)?;
@@ -294,7 +295,7 @@ pub(crate) fn string(lexer: &mut Lexer, source: &[u8], start: usize, newline: bo
         }
         found.escaped = true;
         let Some((e, escape_length)) = text::decode(source, at + 1) else {
-            return Err(error(start, Problem::UnterminatedString))
+            return Err(error(start, SyntaxErrorKind::UnterminatedString))
         };
         let after = at + 1 + escape_length;
         if is_line_terminator(e) {
@@ -304,15 +305,15 @@ pub(crate) fn string(lexer: &mut Lexer, source: &[u8], start: usize, newline: bo
             lexer.units.push(value);
             at = after;
         } else if e == 0x78 {
-            let Some(high) = hex_digit(byte(source, after)) else { return Err(error(at, Problem::InvalidEscape)) };
+            let Some(high) = hex_digit(byte(source, after)) else { return Err(error(at, SyntaxErrorKind::InvalidEscape)) };
             let Some(low) = hex_digit(peek(source, after, 1)) else {
-                return Err(error(at, Problem::InvalidEscape))
+                return Err(error(at, SyntaxErrorKind::InvalidEscape))
             };
             lexer.units.push((high * 16 + low) as u16);
             at = after + 2;
         } else if e == 0x75 {
             let Some((value, end)) = unicode_escape(source, after) else {
-                return Err(error(at, Problem::InvalidEscape))
+                return Err(error(at, SyntaxErrorKind::InvalidEscape))
             };
             push(&mut lexer.units, value, at)?;
             at = end;
@@ -333,12 +334,12 @@ pub(crate) fn string(lexer: &mut Lexer, source: &[u8], start: usize, newline: bo
             at = after;
         }
     }
-    Err(error(start, Problem::UnterminatedString))
+    Err(error(start, SyntaxErrorKind::UnterminatedString))
 }
 
 /// A template part from `from`, just after the `` ` `` or `}` at `start`: up to the `` ` `` that ends the template
 /// or the `${` that begins a substitution.
-pub(crate) fn template(lexer: &mut Lexer, source: &[u8], from: usize, start: usize, newline: bool) -> Result<Token, Error>
+pub(crate) fn template(lexer: &mut Lexer, source: &[u8], from: usize, start: usize, newline: bool) -> Result<Token, SyntaxError>
     requires { specs.fits source.now from }
 {
     let opens = byte(source, start) == b'`';
@@ -347,7 +348,7 @@ pub(crate) fn template(lexer: &mut Lexer, source: &[u8], from: usize, start: usi
     let mut cooked = true;
     let mut at = from;
     while at < source.len() {
-        let Some((c, length)) = text::decode(source, at) else { return Err(error(at, Problem::Encoding)) };
+        let Some((c, length)) = text::decode(source, at) else { return Err(error(at, SyntaxErrorKind::InvalidUtf8)) };
         let next_byte = peek(source, at, 1);
         if c == 0x60 || (c == 0x24 && next_byte == b'{') {
             let kind = if c == 0x60 {
@@ -383,7 +384,7 @@ pub(crate) fn template(lexer: &mut Lexer, source: &[u8], from: usize, start: usi
         }
         raw.push(0x5c);
         let Some((e, escape_length)) = text::decode(source, at + 1) else {
-            return Err(error(start, Problem::UnterminatedTemplate))
+            return Err(error(start, SyntaxErrorKind::UnterminatedTemplate))
         };
         let after = at + 1 + escape_length;
         if is_line_terminator(e) {
@@ -445,11 +446,11 @@ pub(crate) fn template(lexer: &mut Lexer, source: &[u8], from: usize, start: usi
             at = after;
         }
     }
-    Err(error(start, Problem::UnterminatedTemplate))
+    Err(error(start, SyntaxErrorKind::UnterminatedTemplate))
 }
 
 /// A RegularExpressionLiteral whose `/` is at `start`: its body up to the `/` outside a class, then its flags.
-pub(crate) fn regexp(source: &[u8], start: usize, newline: bool) -> Result<Token, Error>
+pub(crate) fn regexp(source: &[u8], start: usize, newline: bool) -> Result<Token, SyntaxError>
     requires { specs.fits source.now start × (start < length source.now) }
 {
     let mut at = start + 1;
@@ -457,16 +458,16 @@ pub(crate) fn regexp(source: &[u8], start: usize, newline: bool) -> Result<Token
     let mut body_end = start;
     let mut closed = false;
     while at < source.len() && !closed {
-        let Some((c, length)) = text::decode(source, at) else { return Err(error(at, Problem::Encoding)) };
+        let Some((c, length)) = text::decode(source, at) else { return Err(error(at, SyntaxErrorKind::InvalidUtf8)) };
         if is_line_terminator(c) {
-            return Err(error(start, Problem::UnterminatedRegExp));
+            return Err(error(start, SyntaxErrorKind::UnterminatedRegExp));
         }
         if c == 0x5c {
             let Some((e, escape_length)) = text::decode(source, at + 1) else {
-                return Err(error(start, Problem::UnterminatedRegExp))
+                return Err(error(start, SyntaxErrorKind::UnterminatedRegExp))
             };
             if is_line_terminator(e) {
-                return Err(error(start, Problem::UnterminatedRegExp));
+                return Err(error(start, SyntaxErrorKind::UnterminatedRegExp));
             }
             at = at + 1 + escape_length;
         } else {
@@ -482,14 +483,14 @@ pub(crate) fn regexp(source: &[u8], start: usize, newline: bool) -> Result<Token
         }
     }
     if !closed {
-        return Err(error(start, Problem::UnterminatedRegExp));
+        return Err(error(start, SyntaxErrorKind::UnterminatedRegExp));
     }
     let flags_start = at;
     while at < source.len() {
         if byte(source, at) == b'\\' {
-            return Err(error(at, Problem::EscapedFlags));
+            return Err(error(at, SyntaxErrorKind::InvalidFlags));
         }
-        let Some((c, length)) = text::decode(source, at) else { return Err(error(at, Problem::Encoding)) };
+        let Some((c, length)) = text::decode(source, at) else { return Err(error(at, SyntaxErrorKind::InvalidUtf8)) };
         if !is_identifier_part(c) {
             break;
         }

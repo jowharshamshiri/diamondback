@@ -1,0 +1,184 @@
+// Copyright 2026 The diamondback contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Going through a tree without recursion.
+
+use crate::ast::{self, Tag};
+use crate::tree::{Node, Tree};
+use std::vec::Vec;
+
+/// A step of a walk.
+#[derive(Clone, Copy)]
+pub enum Step<'t> {
+    /// A node, before what is below it.
+    Enter(Node<'t>),
+    /// The same node, after all that is below it.
+    Leave(Node<'t>),
+}
+
+/// An iterator that enters and leaves a node and every node below it, in the order of the source.
+///
+/// What a node is made of comes in the order it is written: the body of `do … while` before its test. A key and its value that
+/// are written once, as in `{a}`, come once, and so do both names of `import {a}` and `export {a}`. A `Hole` is no step.
+#[derive(Drop)]
+pub struct Walk<'t> {
+    top: Node<'t>,
+    /// What is to come, the next last: a node, and whether it is to be left.
+    stack: Vec<(usize, bool)>,
+    /// More steps than any tree has.
+    left: usize,
+}
+
+impl<'t> Walk<'t> {
+    pub(crate) fn new(top: Node<'t>) -> Walk<'t> {
+        let mut stack: Vec<(usize, bool)> = Vec::new();
+        stack.push((top.index, false));
+        Walk { top, stack, left: top.tree.len().saturating_mul(2) }
+    }
+}
+
+fn add(stack: &mut Vec<(usize, bool)>, index: usize) {
+    if index != ast::NOTHING {
+        stack.push((index, false));
+    }
+}
+
+fn add_list(tree: &Tree, stack: &mut Vec<(usize, bool)>, list: usize) {
+    let count = tree.ast.count(list).unwrap_or(0);
+    for i in 0..count {
+        if let Some(index) = tree.ast.item(list, i) {
+            add(stack, index);
+        }
+    }
+}
+
+/// Puts what the node `index` is made of on the stack, the first first.
+fn add_parts(tree: &Tree, stack: &mut Vec<(usize, bool)>, index: usize) {
+    let Some(node) = tree.ast.get(index) else { return };
+    match node.tag {
+        Tag::Nothing | Tag::Identifier | Tag::PrivateName | Tag::Number | Tag::BigInt | Tag::String | Tag::True
+        | Tag::False | Tag::Null | Tag::This | Tag::Super | Tag::NewTarget | Tag::ImportMeta | Tag::RegExp
+        | Tag::TemplateElement | Tag::Empty | Tag::Debugger | Tag::Break | Tag::Continue => {}
+        Tag::Script | Tag::Module | Tag::Array | Tag::Object | Tag::ArrayPattern | Tag::ObjectPattern | Tag::Sequence
+        | Tag::Block | Tag::StaticBlock | Tag::VariableDeclaration => add_list(tree, stack, node.a),
+        Tag::Unary | Tag::Update | Tag::OptionalChain | Tag::Parenthesized | Tag::Spread | Tag::Yield | Tag::Await
+        | Tag::RestElement | Tag::ExpressionStatement | Tag::Return | Tag::Throw | Tag::ExportDefault
+        | Tag::ExportDeclaration | Tag::Member | Tag::PrivateMember => add(stack, node.a),
+        Tag::PrivateIn | Tag::Labeled => add(stack, node.b),
+        Tag::Template => {
+            let count = tree.ast.count(node.a).unwrap_or(0);
+            for i in 0..count {
+                add(stack, tree.ast.item(node.a, i).unwrap_or(ast::NOTHING));
+                add(stack, tree.ast.item(node.b, i).unwrap_or(ast::NOTHING));
+            }
+        }
+        Tag::Property => {
+            if node.flags & ast::PROPERTY_SHORTHAND == 0 {
+                add(stack, node.a);
+            }
+            add(stack, node.b);
+        }
+        Tag::ImportSpecifier => {
+            if tree.raw_start(node.a) != tree.raw_start(node.b) {
+                add(stack, node.a);
+            }
+            add(stack, node.b);
+        }
+        Tag::ExportSpecifier => {
+            add(stack, node.a);
+            if node.b != node.a {
+                add(stack, node.b);
+            }
+        }
+        Tag::Function => {
+            add(stack, node.a);
+            add_list(tree, stack, node.b);
+            add_list(tree, stack, node.c);
+        }
+        Tag::Class => {
+            add(stack, node.a);
+            add(stack, node.b);
+            add_list(tree, stack, node.c);
+        }
+        Tag::ClassMember => {
+            if node.flags & 0xff == ast::MEMBER_STATIC_BLOCK {
+                add_parts_of_block(tree, stack, node.b);
+            } else {
+                add(stack, node.a);
+                add(stack, node.b);
+            }
+        }
+        Tag::TaggedTemplate | Tag::Binary | Tag::Logical | Tag::Assign | Tag::ComputedMember | Tag::AssignmentPattern
+        | Tag::ImportCall | Tag::Declarator | Tag::While | Tag::With | Tag::ImportAttribute => {
+            add(stack, node.a);
+            add(stack, node.b);
+        }
+        Tag::DoWhile => {
+            add(stack, node.b);
+            add(stack, node.a);
+        }
+        Tag::Conditional | Tag::If | Tag::ForIn | Tag::ForOf => {
+            add(stack, node.a);
+            add(stack, node.b);
+            add(stack, node.c);
+        }
+        Tag::For | Tag::Try => {
+            add(stack, node.a);
+            add(stack, node.b);
+            add(stack, node.c);
+            add(stack, node.d);
+        }
+        Tag::Call | Tag::New | Tag::Switch | Tag::Case => {
+            add(stack, node.a);
+            add_list(tree, stack, node.b);
+        }
+        Tag::Import => {
+            add_list(tree, stack, node.b);
+            add(stack, node.a);
+            add_list(tree, stack, node.c);
+        }
+        Tag::ExportNamed => {
+            add_list(tree, stack, node.a);
+            add(stack, node.b);
+            add_list(tree, stack, node.c);
+        }
+        Tag::ExportAll => {
+            add(stack, node.b);
+            add(stack, node.a);
+            add_list(tree, stack, node.c);
+        }
+    }
+}
+
+/// A static block's statements: the block and the member that holds it are one node to who reads the tree.
+fn add_parts_of_block(tree: &Tree, stack: &mut Vec<(usize, bool)>, block: usize) {
+    if let Some(node) = tree.ast.get(block) {
+        add_list(tree, stack, node.a);
+    }
+}
+
+impl<'t> Iterator for Walk<'t> {
+    type Item = Step<'t>;
+
+    ghost next_gives = { specs.Lifted specs.Gives_step };
+    ghost remaining = { specs.steps_left };
+
+    fn next(&mut self) -> Option<Step<'t>> {
+        if self.left == 0 {
+            return None;
+        }
+        let (index, is_done) = self.stack.pop()?;
+        self.left -= 1;
+        let node = Node { tree: self.top.tree, index };
+        if is_done {
+            return Some(Step::Leave(node));
+        }
+        self.stack.push((index, true));
+        let before = self.stack.len();
+        add_parts(self.top.tree, &mut self.stack, index);
+        if let Some(parts) = self.stack.get_mut(before..) {
+            parts.reverse();
+        }
+        Some(Step::Enter(node))
+    }
+}

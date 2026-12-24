@@ -389,3 +389,85 @@ fn section_15_9_parameters_of_an_async_arrow_name_no_await() {
     assert!(accepts(b"async({await}); async(await); async (a) => { ({b: 1}) }", script()));
     assert!(accepts(b"async (a = function (await, b = await) {}) => 1; async (a = {b(await) {}}) => 1", script()));
 }
+
+/// Checks that each source is refused, with `kind`, as a script or, if it exports, as a module.
+#[partial]
+fn all_refused(sources: &[&str], kind: SyntaxErrorKind) {
+    for source in sources {
+        let goals = if source.contains("export") { module() } else { script() };
+        assert!(refuses(source.as_bytes(), goals) == Some(kind));
+    }
+}
+
+#[test]
+#[partial]
+fn section_14_3_3_a_binding_pattern_holds_names_under_defaults_too() {
+    all_refused(
+        &[
+            "([a.b] = 1) => 1",
+            "([(a)] = 1) => 1",
+            "({x: [a.b] = 1}) => 1",
+            "([[a.b] = 1]) => 1",
+            "([...[a.b]] = 1) => 1",
+            "([{...a.b}] = 1) => 1",
+            "async ([a.b] = 1) => 1",
+            "let [[a.b] = 1] = c",
+            "let [[[a.b] = 1] = 2] = c",
+            "let [[...a.b] = 1] = c",
+            "let [[a.b = 2] = 1] = c",
+            "let [{...a.b} = 1] = c",
+            "var {x: [a.b] = 1} = c",
+            "const {x: {y: a[b]} = 1} = c",
+            "function f([{x: a.b} = 1]) {}",
+            "try {} catch ([[a.b] = 1]) {}",
+            "for (let [[a.b] = 1] of c) ;",
+            "export let [[a.b] = 1] = c;",
+        ],
+        SyntaxErrorKind::InvalidTarget,
+    );
+    all_refused(&["'use strict'; let [[eval] = 1] = c", "'use strict'; ([{arguments} = 1]) => 1"], SyntaxErrorKind::StrictEvalOrArguments);
+    all_refused(&["let [[a] = 1, {b: a} = 2] = c", "let a; { var [[a] = 1] = c }"], SyntaxErrorKind::Redeclaration);
+    for source in [
+        "([a] = 1) => a; let [[b, {c: [d] = 1, ...e} = 2, ...f] = 1] = g",
+        "[[a.b] = 1, {x: [(c)] = 1, ...d.e} = 2, ...[f[g]]] = h",
+        "for ([[a.b] = 1] of c) ;",
+    ] {
+        assert!(accepts(source.as_bytes(), script()));
+    }
+}
+
+#[test]
+#[partial]
+fn section_13_2_5_1_a_literal_that_is_no_pattern_keeps_no_initializer() {
+    all_refused(
+        &[
+            "async({a = 1})",
+            "async({a = 1}).x = 2",
+            "async({a = 1})[0] = 2",
+            "async({a = 1})`t`.x = 2",
+            "async(...[{a = 1}]).x = 2",
+            "[async({a = 1}).x] = c",
+            "[...async({a = 1}).x] = c",
+            "({b: async({a = 1}).x} = c)",
+            "([b = async({a = 1}).x]) => 1",
+            "for (async({a = 1}).x of c) ;",
+            "for (async({a = 1}).x in c) ;",
+            "async({__proto__: 1, __proto__: 2}).x = 3",
+            "({a = 1}).x = 2",
+            "[{a = 1}.x] = 2",
+            "new {a = 1}().x = 2",
+            "[({a = 1})] = 2",
+            "class A extends {a = 1} {}",
+            "class A extends [{a = 1}] {}",
+            "(class extends async({a = 1}) {})",
+            "class A extends {__proto__: 1, __proto__: 2} {}",
+            "export default class extends {a = 1} {}",
+            "export default class A extends {a = 1} {}",
+            "[class extends {a = 1} {}] = 1",
+        ],
+        SyntaxErrorKind::InvalidInitializer,
+    );
+    for source in ["async ({a = 1}) => 1", "async ([{a = 1}], {b = 2}) => 1", "[{a = 1}, ...[{b = 2}]] = c", "({x: {a = 1}} = b)", "for ({a = 1} of b) ;", "class A extends ({a = 1} = b) {}", "({__proto__: a, __proto__: b} = c)"] {
+        assert!(accepts(source.as_bytes(), script()));
+    }
+}

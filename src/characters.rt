@@ -49,11 +49,3 @@ pub fn is_white_space(c: char) -> bool {
         _ => class_of(c as u32) & SPACE_SEPARATOR != 0,
     }
 }
-
-/// Whether `c` ends a line: a line feed, a carriage return, U+2028 or U+2029.
-pub fn is_line_terminator(c: char) -> bool {
-    match c {
-        '\n' | '\r' | '\u{2028}' | '\u{2029}' => true,
-        _ => false,
-    }
-}

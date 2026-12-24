@@ -79,7 +79,7 @@ fn label(node: Node<'_>, source: &str) -> String {
         Kind::Update { op, .. } => format!("{op:?}"),
         Kind::Binary { op, .. } => format!("{op:?}"),
         Kind::Logical { op, .. } => format!("{op:?}"),
-        Kind::PrivateIn { name, .. } => format!("#{name} in"),
+        Kind::PrivateIn { name, .. } => format!("#{} in", name.text()),
         Kind::Assign { op, .. } => match op {
             AssignOp::Assign => String::from("Assign"),
             AssignOp::Binary(op) => format!("Assign {op:?}"),
@@ -88,9 +88,9 @@ fn label(node: Node<'_>, source: &str) -> String {
         Kind::Conditional { .. } => String::from("Conditional"),
         Kind::Call { is_optional, .. } => format!("Call{}", flag(is_optional, "optional")),
         Kind::New { .. } => String::from("New"),
-        Kind::Dot { name, is_optional, .. } => format!(".{name}{}", flag(is_optional, "optional")),
+        Kind::Dot { name, is_optional, .. } => format!(".{}{}", name.text(), flag(is_optional, "optional")),
         Kind::Index { is_optional, .. } => format!("Index{}", flag(is_optional, "optional")),
-        Kind::PrivateDot { name, is_optional, .. } => format!(".#{name}{}", flag(is_optional, "optional")),
+        Kind::PrivateDot { name, is_optional, .. } => format!(".#{}{}", name.text(), flag(is_optional, "optional")),
         Kind::OptionalChain(_) => String::from("Chain"),
         Kind::ImportCall { .. } => String::from("ImportCall"),
         Kind::Sequence(_) => String::from("Sequence"),
@@ -117,13 +117,13 @@ fn label(node: Node<'_>, source: &str) -> String {
         Kind::While { .. } => String::from("While"),
         Kind::DoWhile { .. } => String::from("DoWhile"),
         Kind::With { .. } => String::from("With"),
-        Kind::Break(label) => format!("Break {}", label.unwrap_or("-")),
-        Kind::Continue(label) => format!("Continue {}", label.unwrap_or("-")),
+        Kind::Break(label) => format!("Break {}", label.map_or("-", |it| it.text())),
+        Kind::Continue(label) => format!("Continue {}", label.map_or("-", |it| it.text())),
         Kind::Return(_) => String::from("Return"),
         Kind::Throw(_) => String::from("Throw"),
         Kind::Switch { .. } => String::from("Switch"),
         Kind::Case { test, .. } => String::from(if test.is_some() { "Case" } else { "DefaultCase" }),
-        Kind::Labeled { label, .. } => format!("{label}:"),
+        Kind::Labeled { label, .. } => format!("{}:", label.text()),
         Kind::Try { parameter, handler, finalizer, .. } => {
             format!("Try{}{}{}", flag(parameter.is_some(), "parameter"), flag(handler.is_some(), "catch"),
                 flag(finalizer.is_some(), "finally"))
@@ -485,4 +485,25 @@ fn the_example_of_the_readme() {
     let names = functions(b"function a() { return function b() {} }").unwrap();
     assert!(names.len() == 2 && names[0].as_str() == "a" && names[1].as_str() == "b");
     assert!(functions(b"let a; let a").err().unwrap().to_string() == "a name declared twice at byte 11");
+}
+
+#[test]
+#[partial]
+fn names_without_a_node_have_their_places() {
+    let source = "l: for (;;) { a . b; a?.\\u0063; continue l; break  l; } class A { #d; e() { this. #d; #d in f } }";
+    let tree = parse_script(source.as_bytes()).unwrap();
+    let mut found: Vec<(&str, &str)> = Vec::new();
+    for step in tree.root().walk() {
+        let Step::Enter(node) = step else { continue };
+        let name = match node.kind() {
+            Kind::Dot { name, .. } | Kind::PrivateDot { name, .. } | Kind::PrivateIn { name, .. } => name,
+            Kind::Labeled { label, .. } => label,
+            Kind::Break(Some(label)) | Kind::Continue(Some(label)) => label,
+            _ => continue,
+        };
+        assert!(name.start() >= node.start() && name.end() <= node.end());
+        found.push((name.text(), source.get(name.start()..name.end()).unwrap()));
+    }
+    let expected = [("l", "l"), ("b", "b"), ("c", "\\u0063"), ("l", "l"), ("l", "l"), ("d", "#d"), ("d", "#d")];
+    assert!(found.as_slice() == expected);
 }

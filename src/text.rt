@@ -1,7 +1,7 @@
 // Copyright 2026 The diamondback contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! UTF-8 decoding of source text, and UTF-16 encoding of the values of tokens.
+//! UTF-8 decoding of source text, and the encodings of what tokens hold: names in UTF-8, the values of strings in UTF-16.
 
 use crate::lexer::Span;
 use std::vec::Vec;

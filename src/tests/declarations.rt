@@ -225,3 +225,29 @@ fn names_that_meet_in_the_table_stay_apart() {
     }
     assert!(names.len() == word::COUNT + 100_000 && names.work.steps > before);
 }
+
+#[test]
+#[partial]
+fn small_classes_in_a_large_one_take_steps_in_proportion() {
+    // The uses of the large class wait for its end, while each small one closes.
+    const COUNT: usize = 10_000;
+    let uses = "this.#x;".repeat(COUNT);
+    let classes = "(class {#y;a() {this.#y; this.#x}});".repeat(COUNT);
+    let source = format!("class A {{ #x; a() {{ {uses} {classes} }} }}");
+    assert!(parse(source.as_bytes(), SCRIPT, &[]).ok().unwrap().names.work.steps / COUNT < 30);
+}
+
+#[test]
+#[partial]
+fn a_private_name_is_that_of_a_class_around_it() {
+    for (source, at) in [
+        ("class A { a() { this.#z; (class { #z; }); } }", 21),
+        ("class A { a() { (class { #z; }); this.#z; } }", 38),
+        ("class A { a() { (class { b() { this.#z; } }); } }", 36),
+        ("class A extends (class { a() { this.#z; } }) { #z; }", 36),
+    ] {
+        let error = parse(source.as_bytes(), SCRIPT, &[]).err().unwrap();
+        assert!(error.kind == SyntaxErrorKind::UndeclaredPrivateName && error.at == at);
+    }
+    assert!(parse(b"class A { a() { (class { b() { this.#z; } }); } #z; }", SCRIPT, &[]).is_ok());
+}

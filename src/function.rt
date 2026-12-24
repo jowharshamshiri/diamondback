@@ -75,7 +75,9 @@ pub(crate) fn bound_names(p: &Parser, index: usize, out: &mut Vec<(u32, usize)>,
             }
             Ok(())
         }
-        _ => Ok(()),
+        Tag::Nothing => Ok(()),
+        // Nothing else can be bound, and `to_pattern` has let nothing else through.
+        _ => fail(node.start, SyntaxErrorKind::InvalidTarget),
     }
 }
 
@@ -630,23 +632,22 @@ fn declare_private(p: &mut Parser, name: u32, at: usize, kind: u32, is_static: b
     Ok(())
 }
 
-/// Resolves the private names used in the class body that closes: a use of a name it declares is settled; any
-/// other is left for an enclosing class, or is an error outside every class.
-fn close_private_scope(p: &mut Parser) -> Result<(), SyntaxError> {
+/// Resolves the private names used in the class body that closes, which are those from `first` on: a use of a name it
+/// declares is settled; any other is left for an enclosing class, or is an error outside every class.
+fn close_private_scope(p: &mut Parser, first: usize) -> Result<(), SyntaxError> {
     let depth = p.class_depth;
-    let uses = std::mem::replace(&mut p.private_uses, Vec::new());
-    let mut kept: Vec<PrivateUse> = Vec::new();
+    let mut uses: Vec<PrivateUse> = Vec::new();
+    if let Some(own) = p.private_uses.get(first..) {
+        uses.extend_from_slice(own);
+    }
+    p.private_uses.truncate(first);
     // Of the uses that are left, one of each name says enough.
     begin_list(p);
     let mut i = 0;
     while i < uses.len() {
-        let mut using = uses[i];
+        let using = uses[i];
         i += 1;
         p.lexer.names.work.count();
-        if using.class_depth < depth {
-            kept.push(using);
-            continue;
-        }
         if private_here(p, last_private(p, using.name)).is_some() {
             continue;
         }
@@ -658,11 +659,9 @@ fn close_private_scope(p: &mut Parser) -> Result<(), SyntaxError> {
             return fail(using.at, SyntaxErrorKind::UndeclaredPrivateName);
         }
         if !is_listed(p, using.name) {
-            using.class_depth = depth - 1;
-            kept.push(using);
+            p.private_uses.push(using);
         }
     }
-    p.private_uses = kept;
     while p.private_names.len() > 0 {
         let last = p.private_names[p.private_names.len() - 1];
         if last.class_depth != depth {
@@ -710,8 +709,9 @@ pub(crate) fn class(p: &mut Parser, source: &[u8], outer: Context, depth: u32, d
     }
     let class_depth = p.class_depth + 1;
     p.class_depth = class_depth;
+    let first_use = p.private_uses.len();
     let members = class_body(p, source, ctx, d, heritage != ast::NOTHING);
-    let closed = close_private_scope(p);
+    let closed = close_private_scope(p, first_use);
     p.class_depth = class_depth - 1;
     let members = members?;
     closed?;

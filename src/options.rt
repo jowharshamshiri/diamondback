@@ -227,6 +227,8 @@ impl Position {
 
 /// The line and the column of the byte `at` of `source`, or of its end if there is no such byte. The four line terminators of
 /// ECMA-262 end a line, and a carriage return with a line feed after it is one.
+///
+/// It goes through the source from its start on each call. For many places, go through the lines once yourself.
 pub fn position(source: &[u8], at: usize) -> Position {
     let mut line: usize = 1;
     let mut column: usize = 1;

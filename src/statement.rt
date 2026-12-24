@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Statements and declarations (ECMA-262 §14, and Annex B.3's function declarations in `if` and labelled
-//! statements), directive prologues, and the Script body.
+//! statements), directive prologues, and the Script body, with the scopes that they open.
 
 use crate::ast::{self, Tag};
 use crate::expression::{self, assignment, expression, to_assignment_target, to_pattern};

@@ -143,6 +143,31 @@ impl<'t> Iterator for Nodes<'t> {
     }
 }
 
+/// A name that a node holds without a node of its own, and where it stands.
+#[derive(Clone, Copy)]
+pub struct Name<'t> {
+    text: &'t str,
+    start: usize,
+    end: usize,
+}
+
+impl<'t> Name<'t> {
+    /// The name, with its escapes read, and without the `#` of a private one.
+    pub fn text(self) -> &'t str {
+        self.text
+    }
+
+    /// The byte of the source that it starts at, which for a private name is that of its `#`.
+    pub fn start(self) -> usize {
+        self.start
+    }
+
+    /// The byte of the source after its last.
+    pub fn end(self) -> usize {
+        self.end
+    }
+}
+
 /// A part of the source, from the byte `start` up to `end`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -358,18 +383,18 @@ pub enum Kind<'t> {
     Binary { op: BinaryOp, left: Node<'t>, right: Node<'t> },
     Logical { op: LogicalOp, left: Node<'t>, right: Node<'t> },
     /// `#name in object`.
-    PrivateIn { name: &'t str, object: Node<'t> },
+    PrivateIn { name: Name<'t>, object: Node<'t> },
     Assign { op: AssignOp, target: Node<'t>, value: Node<'t> },
     Conditional { test: Node<'t>, consequent: Node<'t>, alternate: Node<'t> },
     /// A call. An argument may be a `Spread`.
     Call { callee: Node<'t>, arguments: Nodes<'t>, is_optional: bool },
     New { callee: Node<'t>, arguments: Nodes<'t> },
     /// `object.name`, or `object?.name` if it is optional.
-    Dot { object: Node<'t>, name: &'t str, is_optional: bool },
+    Dot { object: Node<'t>, name: Name<'t>, is_optional: bool },
     /// `object[key]`
     Index { object: Node<'t>, key: Node<'t>, is_optional: bool },
     /// `object.#name`
-    PrivateDot { object: Node<'t>, name: &'t str, is_optional: bool },
+    PrivateDot { object: Node<'t>, name: Name<'t>, is_optional: bool },
     /// All that an optional access or call skips if what is before `?.` is null or undefined.
     OptionalChain(Node<'t>),
     ImportCall { specifier: Node<'t>, options: Option<Node<'t>> },
@@ -406,15 +431,15 @@ pub enum Kind<'t> {
     While { test: Node<'t>, body: Node<'t> },
     DoWhile { body: Node<'t>, test: Node<'t> },
     With { object: Node<'t>, body: Node<'t> },
-    Break(Option<&'t str>),
-    Continue(Option<&'t str>),
+    Break(Option<Name<'t>>),
+    Continue(Option<Name<'t>>),
     Return(Option<Node<'t>>),
     Throw(Node<'t>),
     /// Each case is a `Case`.
     Switch { value: Node<'t>, cases: Nodes<'t> },
     /// A case of a switch, whose test is None for `default`.
     Case { test: Option<Node<'t>>, body: Nodes<'t> },
-    Labeled { label: &'t str, body: Node<'t> },
+    Labeled { label: Name<'t>, body: Node<'t> },
     /// `parameter` is a name or a pattern. Of `handler` and `finalizer`, one at least is there.
     Try { block: Node<'t>, parameter: Option<Node<'t>>, handler: Option<Node<'t>>, finalizer: Option<Node<'t>> },
 
@@ -532,8 +557,9 @@ impl<'t> Node<'t> {
     }
 
     /// The name that the Identifier or PrivateName node `index` has.
-    fn name_at(self, index: usize) -> &'t str {
-        self.tree.name(self.tree.raw(index).a)
+    fn name_at(self, index: usize) -> Name<'t> {
+        let raw = self.tree.raw(index);
+        Name { text: self.tree.name(raw.a), start: raw.start, end: raw.end }
     }
 
     /// What it is, and what it is made of.
@@ -669,7 +695,11 @@ impl<'t> Node<'t> {
                 Kind::Call { callee: self.at(raw.a), arguments: self.list(raw.b), is_optional: has(ast::OPTIONAL) }
             }
             Tag::New => Kind::New { callee: self.at(raw.a), arguments: self.list(raw.b) },
-            Tag::Member => Kind::Dot { object: self.at(raw.a), name: tree.name(raw.b), is_optional: has(ast::OPTIONAL) },
+            Tag::Member => Kind::Dot {
+                object: self.at(raw.a),
+                name: Name { text: tree.name(raw.b), start: raw.c, end: raw.d },
+                is_optional: has(ast::OPTIONAL),
+            },
             Tag::ComputedMember => {
                 Kind::Index { object: self.at(raw.a), key: self.at(raw.b), is_optional: has(ast::OPTIONAL) }
             }
@@ -754,7 +784,7 @@ impl<'t> Node<'t> {
         }
     }
 
-    fn label(self, index: usize) -> Option<&'t str> {
+    fn label(self, index: usize) -> Option<Name<'t>> {
         if index == ast::NOTHING { None } else { Some(self.name_at(index)) }
     }
 }

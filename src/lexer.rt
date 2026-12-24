@@ -5,14 +5,15 @@
 //! for the parser, which chooses the goal of each one (whether `/` begins a regular expression) and continues a
 //! template after the `}` that closes a substitution.
 //!
-//! A token carries its byte span, whether a line terminator precedes it, and its value: an identifier's name and a
-//! string's or template's cooked text as UTF-16 code units in `Lexer::units`; a numeric literal's double as bits;
-//! a BigInt literal's digit values in `Lexer::digits`; a regular expression's body and flags as byte spans of the
-//! source. The parser applies the early errors that depend on strict mode from the flags that a token carries.
+//! A token carries its byte span, whether a line terminator precedes it, and its value: an identifier's name
+//! and a BigInt literal's digits as a number in `Lexer::names`; a string's or template's cooked text as UTF-16 code
+//! units in `Lexer::units`; a numeric literal's double as bits; a regular expression's body and flags as byte spans of
+//! the source. The parser applies the early errors that depend on strict mode from the flags that a token carries.
 //!
 //! | Module | What it holds |
 //! |---|---|
-//! | `text` | UTF-8 decoding and UTF-16 encoding |
+//! | `text` | UTF-8 and UTF-16 |
+//! | `names` | the numbers of names |
 //! | `scan` | numeric, string, template and regular expression literals |
 
 use crate::error::{SyntaxError, SyntaxErrorKind};

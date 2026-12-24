@@ -80,6 +80,7 @@ impl<'t> Node<'t> {
 pub enum Step<'t> { Enter(Node<'t>), Leave(Node<'t>) }
 pub struct Nodes<'t> { /* private */ }      // Clone, Copy: len, is_empty, get; an Iterator of Node<'t>
 pub enum Kind<'t> { /* below */ }           // Clone, Copy
+pub struct Name<'t> { /* private */ }       // text, start, end; Clone, Copy
 
 pub struct Token { /* private */ }          // kind, start, end
 pub enum TokenKind { Name, PrivateName, Punctuator, Number, BigInt, String, Template, RegExp }
@@ -94,7 +95,8 @@ pub enum SyntaxErrorKind { /* below */ }
 ## What each does
 
 **Reading.** `parse_script` and `parse_module` take a whole source in UTF-8. The tree owns all it needs, so the source can go. Every place, in
-a node, a token or an error, is a byte of the source, counted from 0; `position` turns one into a line and a column.
+a node, a token or an error, is a byte of the source, counted from 0; `position` turns one into a line and a column. It goes
+through the source from its start on each call.
 
 **Going through a tree.** `Node::kind` says what a node is and gives its parts, by name:
 
@@ -107,6 +109,8 @@ a node, a token or an error, is a byte of the source, counted from 0; `position`
 | Patterns | `ArrayPattern`, `ObjectPattern`, `Default`, `Rest` |
 | Statements | `Empty`, `Debugger`, `Expression`, `Block`, `Declaration`, `Declarator`, `If`, `For`, `ForIn`, `ForOf`, `While`, `DoWhile`, `With`, `Break`, `Continue`, `Return`, `Throw`, `Switch`, `Case`, `Labeled`, `Try` |
 | Items of a module | `Import`, `ImportBinding`, `ExportNames`, `ExportBinding`, `ExportAll`, `ExportDefault`, `ExportDeclaration`, `Attribute` |
+
+A name that is no node of its own, as `b` in `a.b` or a label, is a `Name`: its text and its place.
 
 `Node::walk` goes through a node and all below it in the order of the source, without recursion. `Node::index` is a number below
 `Tree::len`, for a table of your own that says something of each node.
@@ -183,7 +187,8 @@ Reading stops at the first error. That a source is not UTF-8 is found before any
   A build with the compiler's `baseline` generator, which only Bazel files of your own can ask for, needs up to 8.7 MiB: there, lower
   `max_depth` or give the thread 16 MiB.
 - **Length.** A source has at most `MAX_SOURCE` bytes, 1 GiB.
-- **Time** is at most n log n in the source's length, however many names it has. TypeScript's compiler, 9.1 MB of JavaScript, takes
+- **Time** is at most n log n in the source's length for sources of one depth, however many names they have, and grows at most in proportion to
+  the depth, which `MAX_DEPTH` limits. TypeScript's compiler, 9.1 MB of JavaScript, takes
   0.17 s on one core of a desktop processor.
 - **Memory** grows with the number of nodes. Reading TypeScript's compiler, 878,885 nodes, takes 113 MiB at its peak, 13 times the source.
 
@@ -216,6 +221,9 @@ ECMA-262, 17th edition, June 2026, with all of Annex B's syntax but its regular 
 comments that begin with `<!--` and `-->` in a script, functions in blocks, under labels and as the clause of an `if`, a `var` with a catch
 parameter's name, an initializer in `for (var a = 1 in b)`, and a call as the target of an assignment in code that is not strict. Names follow
 Unicode 17.0.0.
+
+**One departure.** `await` and `yield` are errors in the initializer of a class's field, as in `async function f() { class A { x = await 1 } }`. The
+edition's text does not forbid them there, though the initializer runs as a function of its own, which can do neither.
 
 ## What it does not do
 

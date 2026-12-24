@@ -97,7 +97,20 @@ mutant flags-both regexp_literal_early_errors expression.rt \
 mutant rest-part sections_13_4_to_13_15_operators expression.rt \
   $'slot.flags = slot.flags | ast::PROPERTY_REST;' $'slot.flags = slot.flags;'
 
+mutant binding-pattern section_14_3_3_a_binding_pattern_holds_names_under_defaults_too expression.rt \
+  $'return if binding { to_pattern(p, index, ctx, binding, d) } else { Ok(()) };' $'return Ok(());'
+mutant binding-default section_14_3_3_a_binding_pattern_holds_names_under_defaults_too expression.rt \
+  $'return if binding { to_target(p, node.a, ctx, binding, d) } else { Ok(()) };' $'return Ok(());'
+mutant cover-target section_13_2_5_1_a_literal_that_is_no_pattern_keeps_no_initializer expression.rt \
+  $'if inner_cover != NONE && tag != Tag::ArrayPattern && tag != Tag::ObjectPattern {' $'if false {'
+mutant cover-element section_13_2_5_1_a_literal_that_is_no_pattern_keeps_no_initializer expression.rt \
+  $'let may_be_pattern = cover && (tag_of(p, left) == Tag::Array || tag_of(p, left) == Tag::Object);' $'let may_be_pattern = cover;'
+mutant cover-heritage section_13_2_5_1_a_literal_that_is_no_pattern_keeps_no_initializer expression.rt \
+  $'    if p.first_cover_initializer != NONE {\n        return fail(p.first_cover_initializer' $'    if false {\n        return fail(p.first_cover_initializer'
+
 # Names and declarations.
+mutant private-uses a_private_name_is_that_of_a_class_around_it function.rt \
+  $'let first_use = p.private_uses.len();' $'let first_use = 0;'
 mutant names-equal equal_names_are_one_number_in_a_table_that_grows names.rt \
   $'if self.hashes.get(number as usize) == Some(&hash) && self.bytes(number) == name {' $'if self.hashes.get(number as usize) == Some(&hash) && false {'
 mutant names-others names_that_meet_in_the_table_stay_apart names.rt \
@@ -130,6 +143,8 @@ mutant label-block labels_of_a_loop_go_through_other_labels statement.rt \
   $'if p.labels[i].body != at {' $'if false {'
 
 # The tree, and how it is read.
+mutant name-place names_without_a_node_have_their_places tree.rt \
+  $'name: Name { text: tree.name(raw.b), start: raw.c, end: raw.d },' $'name: Name { text: tree.name(raw.b), start: raw.start, end: raw.end },'
 mutant walk-order section_14_statements walk.rt \
   $'        Tag::DoWhile => {\n            add(stack, node.b);\n            add(stack, node.a);' $'        Tag::DoWhile => {\n            add(stack, node.a);\n            add(stack, node.b);'
 mutant walk-reverse section_13_2_literals walk.rt \

@@ -47,7 +47,7 @@ pub use lexer::{Comment, MAX_SOURCE};
 pub use options::{Function, FunctionKind, Options, Position, parse_module, parse_script, position};
 pub use parser::{Lexeme as Token, MAX_DEPTH, TokenKind};
 pub use tree::{
-    AssignOp, BinaryOp, DeclarationKind, FunctionRole, Imported, Kind, LogicalOp, MemberKind, Node, Nodes, PropertyKind,
+    AssignOp, BinaryOp, DeclarationKind, FunctionRole, Imported, Kind, LogicalOp, MemberKind, Name, Node, Nodes, PropertyKind,
     Span, Tree, UnaryOp, UpdateOp,
 };
 pub use walk::{Step, Walk};

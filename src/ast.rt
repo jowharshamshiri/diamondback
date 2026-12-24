@@ -1,10 +1,10 @@
 // Copyright 2026 The diamondback contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The syntax tree: a flat arena of nodes, each with a tag, its source span and four fields whose meaning the tag
+//! The syntax tree as it is held: a flat arena of nodes, each with a tag, its source span and four fields whose meaning the tag
 //! gives, and an arena of lists of node indices. Node 0 is `Tag::Nothing` and stands for an absent child. A name
-//! is its number in the lexer's names, and a string value a span of its UTF-16 units. A list is the index in `Ast::lists` of its length,
-//! which its items follow.
+//! is its number in the lexer's names, and a string value a span of its UTF-16 units. A list is the index in
+//! `Ast::lists` of its length, which its items follow.
 //!
 //! | Tag | a | b | c | d | flags |
 //! |---|---|---|---|---|---|
@@ -25,7 +25,7 @@
 //! | Unary, Update, Binary, Logical, Assign | operand or left | right | | | (its `op`) |
 //! | Conditional | test | consequent | alternate | | |
 //! | Call, New | callee | arguments list (for `new A` without arguments, the empty list) | | | `OPTIONAL` |
-//! | Member | object | property name | | | `OPTIONAL` |
+//! | Member | object | property name | its start | its end | `OPTIONAL` |
 //! | ComputedMember | object | property | | | `OPTIONAL` |
 //! | PrivateMember | object | private name node | | | `OPTIONAL` |
 //! | OptionalChain | chain | | | | |

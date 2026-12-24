@@ -182,6 +182,10 @@ pub(crate) fn assignment(p: &mut Parser, source: &[u8], ctx: Context, depth: u32
     if let Some(op) = assignment_operator(&p.token) {
         if op == Op::Assign {
             to_assignment_target(p, left, ctx)?;
+            let tag = tag_of(p, left);
+            if inner_cover != NONE && tag != Tag::ArrayPattern && tag != Tag::ObjectPattern {
+                return fail(inner_cover, SyntaxErrorKind::InvalidInitializer);
+            }
         } else if op == Op::And || op == Op::Or || op == Op::Coalesce {
             require_simple_target(p, left, ctx)?;
             if inner_cover != NONE {
@@ -205,8 +209,10 @@ pub(crate) fn assignment(p: &mut Parser, source: &[u8], ctx: Context, depth: u32
         p.first_await_word = minimum(outer_await_word, p.first_await_word);
         return Ok(p.ast.add(ast::operation(Tag::Assign, start, p.previous_end, left, right, op)));
     }
-    if inner_cover != NONE && !cover {
-        // An initializer in an object literal is valid only once the literal becomes a pattern.
+    // An initializer in an object literal is valid only once the literal becomes a pattern. That can still happen only if the
+    // expression is the literal, and not if it only holds one: `f({a = 1}).b` is a target whose argument stays an expression.
+    let may_be_pattern = cover && (tag_of(p, left) == Tag::Array || tag_of(p, left) == Tag::Object);
+    if inner_cover != NONE && !may_be_pattern {
         return fail(inner_cover, SyntaxErrorKind::InvalidInitializer);
     }
     p.first_yield_or_await = minimum(outer_yield, inner_yield);
@@ -565,14 +571,14 @@ pub(crate) fn to_assignment_target(p: &mut Parser, index: usize, ctx: Context) -
 /// How deep patterns may nest when they are read again.
 pub(crate) const MAX_PATTERN_DEPTH: u32 = 3000;
 
-/// Rewrites the literal `index` in place as a pattern: an ArrayPattern or ObjectPattern whose elements are
+/// Rewrites the literal `index`, or a pattern that an assignment has made of one, in place as a pattern: an ArrayPattern or ObjectPattern whose elements are
 /// targets with defaults, rest elements last. `binding` asks for a BindingPattern, whose targets are names;
 /// otherwise targets may be any simple assignment target.
 pub(crate) fn to_pattern(p: &mut Parser, index: usize, ctx: Context, binding: bool, depth: u32) -> Result<(), SyntaxError> {
     let d = deeper(depth, 0)?;
     let Some(node) = p.ast.get(index) else { return fail(0, SyntaxErrorKind::InvalidTarget) };
     match node.tag {
-        Tag::Array => {
+        Tag::Array | Tag::ArrayPattern => {
             if let Some(slot) = p.ast.nodes.get_mut(index) {
                 slot.tag = Tag::ArrayPattern;
             }
@@ -581,7 +587,7 @@ pub(crate) fn to_pattern(p: &mut Parser, index: usize, ctx: Context, binding: bo
             while i < count {
                 let element = p.ast.item(node.a, i).ok_or(SyntaxError { at: node.start, kind: SyntaxErrorKind::InvalidTarget })?;
                 if element != ast::NOTHING {
-                    if tag_of(p, element) == Tag::Spread {
+                    if tag_of(p, element) == Tag::Spread || tag_of(p, element) == Tag::RestElement {
                         if i + 1 != count || node.flags & ast::TRAILING_COMMA != 0 {
                             return fail(node.start, SyntaxErrorKind::InvalidRest);
                         }
@@ -594,7 +600,7 @@ pub(crate) fn to_pattern(p: &mut Parser, index: usize, ctx: Context, binding: bo
             }
             Ok(())
         }
-        Tag::Object => {
+        Tag::Object | Tag::ObjectPattern => {
             if let Some(slot) = p.ast.nodes.get_mut(index) {
                 slot.tag = Tag::ObjectPattern;
             }
@@ -660,7 +666,8 @@ pub(crate) fn to_element(p: &mut Parser, index: usize, ctx: Context, binding: bo
         return Ok(());
     }
     if node.tag == Tag::AssignmentPattern {
-        return Ok(());
+        // `[a.b] = 1` has been read as an assignment, whose targets need not be names.
+        return if binding { to_target(p, node.a, ctx, binding, d) } else { Ok(()) };
     }
     to_target(p, index, ctx, binding, d)
 }
@@ -668,27 +675,25 @@ pub(crate) fn to_element(p: &mut Parser, index: usize, ctx: Context, binding: bo
 /// A pattern's target: a nested pattern, or a name (binding) or simple target (assignment).
 pub(crate) fn to_target(p: &mut Parser, index: usize, ctx: Context, binding: bool, depth: u32) -> Result<(), SyntaxError> {
     let d = deeper(depth, 0)?;
-    let tag = tag_of(p, index);
+    let Some(node) = p.ast.get(index) else { return fail(0, SyntaxErrorKind::InvalidTarget) };
+    let tag = node.tag;
     if tag == Tag::Array || tag == Tag::Object {
         return to_pattern(p, index, ctx, binding, d);
     }
     if tag == Tag::ArrayPattern || tag == Tag::ObjectPattern {
-        return Ok(());
+        // A default after it has made it an assignment's pattern: a binding's holds names alone.
+        return if binding { to_pattern(p, index, ctx, binding, d) } else { Ok(()) };
     }
     if binding {
         if tag != Tag::Identifier {
-            return fail(0, SyntaxErrorKind::InvalidTarget);
+            return fail(node.start, SyntaxErrorKind::InvalidTarget);
         }
         return check_binding_name(p, index, ctx);
     }
     if tag == Tag::Parenthesized {
-        let inner = match p.ast.get(index) {
-            Some(node) => node.a,
-            None => return fail(0, SyntaxErrorKind::InvalidTarget),
-        };
-        let inner_tag = tag_of(p, inner);
+        let inner_tag = tag_of(p, node.a);
         if inner_tag == Tag::Array || inner_tag == Tag::Object {
-            return fail(0, SyntaxErrorKind::InvalidTarget);
+            return fail(node.start, SyntaxErrorKind::InvalidTarget);
         }
     }
     require_simple_target(p, index, ctx)
@@ -744,7 +749,7 @@ pub(crate) fn private_name_reference(p: &mut Parser, source: &[u8]) -> Result<us
         advance(p, source)?;
         return Ok(name);
     }
-    p.private_uses.push(crate::parser::PrivateUse { name: token.name, at: token.start, class_depth: p.class_depth });
+    p.private_uses.push(crate::parser::PrivateUse { name: token.name, at: token.start });
     let name = p.ast.add(ast::node(Tag::PrivateName, token.start, token.end, token.name as usize, 0, 0, 0, 0));
     advance(p, source)?;
     Ok(name)
@@ -764,14 +769,6 @@ fn left_hand_side(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Re
     } else {
         primary(p, source, ctx, d)?
     };
-    // An object literal with a `{a = 1}` initializer that a member, call or template follows is no pattern, nor can
-    // it become one: its initializer is an error now (§13.2.5.1).
-    let suffix = is_punct(&p.token, Punct::Dot) || is_punct(&p.token, Punct::QuestionDot)
-        || is_punct(&p.token, Punct::LeftBracket) || is_punct(&p.token, Punct::LeftParen)
-        || p.token.kind == Kind::NoSubstitutionTemplate || p.token.kind == Kind::TemplateHead;
-    if suffix && p.first_cover_initializer != NONE && p.first_cover_initializer >= start {
-        return fail(p.first_cover_initializer, SyntaxErrorKind::InvalidInitializer);
-    }
     let mut chained = false;
     let is_async_word = tag_of(p, object) == Tag::Identifier
         && name_of_node(p, object) == word::ASYNC as usize
@@ -856,9 +853,10 @@ fn member_name(p: &mut Parser, source: &[u8], object: usize, start: usize, flags
     if p.token.kind != Kind::Identifier {
         return fail(p.token.start, SyntaxErrorKind::UnexpectedToken);
     }
-    let name = p.token.name as usize;
+    let name = p.token;
     advance(p, source)?;
-    Ok(p.ast.add(ast::node(Tag::Member, start, p.previous_end, object, name, 0, 0, flags)))
+    Ok(p.ast.add(ast::node(Tag::Member, start, p.previous_end, object, name.name as usize, name.start,
+        name.end, flags)))
 }
 
 /// Arguments: `(`, assignment expressions and spreads separated by commas, a trailing comma, `)`.
@@ -1481,8 +1479,16 @@ fn is_escaped(p: &Parser, index: usize) -> bool {
     }
 }
 
-/// LeftHandSideExpression, for a class heritage.
+/// LeftHandSideExpression, for a class heritage. This and `assignment` are where expressions begin, so they judge the
+/// initializers that only a pattern may have; a heritage is none.
 pub(crate) fn left_hand_side_expression(p: &mut Parser, source: &[u8], ctx: Context, depth: u32) -> Result<usize, SyntaxError> {
     let d = deeper(depth, p.token.start)?;
-    left_hand_side(p, source, ctx, d)
+    let outer_cover = p.first_cover_initializer;
+    p.first_cover_initializer = NONE;
+    let value = left_hand_side(p, source, ctx, d)?;
+    if p.first_cover_initializer != NONE {
+        return fail(p.first_cover_initializer, SyntaxErrorKind::InvalidInitializer);
+    }
+    p.first_cover_initializer = outer_cover;
+    Ok(value)
 }

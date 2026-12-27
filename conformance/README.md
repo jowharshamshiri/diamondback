@@ -1,7 +1,7 @@
 # Conformance
 
 `run.sh` checks that `src/table.rt` is what `table/` makes of Unicode's files, and that diamondback answers Test262's syntax cases as they say.
-It needs git, curl, a network for the first run, and an installed Rattle toolchain 0.3.58.
+It needs git, curl, a network for the first run, and an installed Rattle toolchain 0.27.376.
 
 | Files | From | Pinned by |
 |---|---|---|

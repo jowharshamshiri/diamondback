@@ -18,7 +18,7 @@
 //! | `ast`, `tree`, `walk` | the tree as it is held, as it is read, and going through it |
 //! | `options`, `error` | what is read and how, and why a source is refused |
 
-#![targets("x86_64-linux")]
+#![targets("x86_64-linux", "aarch64-macos")]
 #![total]
 
 mod ast;

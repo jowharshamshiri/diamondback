@@ -1029,5 +1029,5 @@ pub(crate) fn dynamic_function(
     if let Some(unresolved) = p.private_uses.get(0) {
         return fail(unresolved.at, SyntaxErrorKind::UndeclaredPrivateName);
     }
-    Ok(finish(p, root))
+    finish(p, root)
 }

@@ -178,6 +178,14 @@ mutant line-pair lines_and_columns options.rt \
 mutant error-place errors_say_what_and_where error.rt \
   $'{text} at byte {}' $'{text} at {}'
 
+# What the tree is held in.
+mutant number-halves nodes_are_small_and_hold_what_they_are_given ast.rt \
+  $'(node.a % HALF, node.a / HALF)' $'(node.a % HALF, 0)'
+mutant number-cut a_number_past_32_bits_refuses_the_source ast.rt \
+  $'                self.is_over = true;\n' $''
+mutant number-refused a_number_past_32_bits_refuses_the_source parser.rt \
+  $'if ast.is_over {' $'if false {'
+
 [ ${#names[@]} -gt 0 ] || { echo "error: no mutant has such a name" >&2; exit 1; }
 status=0
 (cd "$work" && "$root/tools/bazel.sh" test --keep_going --jobs="${JOBS:-4}" --test_output=errors //...) > "$work/build.log" 2>&1 || status=$?

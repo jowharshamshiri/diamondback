@@ -265,10 +265,31 @@ pub(crate) struct Node {
     pub(crate) op: Op,
 }
 
+/// A node as the arena has it, in 32 bytes: a source of a megabyte has a quarter of a million. A source is at most 2^30 bytes, so its places, and the
+/// numbers of what is made of it, go into 32 bits; what does not is noted (`Ast::is_over`) and refuses the source. Of a Number, `a` and `b` are the halves of its
+/// bits, the low one first.
+#[derive(Clone, Copy)]
+pub(crate) struct Held {
+    start: u32,
+    end: u32,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    pub(crate) flags: u32,
+    pub(crate) tag: Tag,
+    op: Op,
+}
+
+/// How many numbers one of the halves of a Number's bits has.
+const HALF: usize = 4_294_967_296;
+
 #[derive(Drop)]
 pub(crate) struct Ast {
-    pub(crate) nodes: Vec<Node>,
-    pub(crate) lists: Vec<usize>,
+    pub(crate) nodes: Vec<Held>,
+    lists: Vec<u32>,
+    /// A place or a number was met that 32 bits do not hold: the tree is not that of its source.
+    pub(crate) is_over: bool,
 }
 
 /// The absent node or list: node 0 is the Nothing node and list 0 the empty list, so no node or list made is it.
@@ -276,40 +297,80 @@ pub(crate) const NOTHING: usize = 0;
 
 impl Ast {
     pub(crate) fn new() -> Ast {
-        let mut nodes: Vec<Node> = Vec::new();
-        nodes.push(Node { tag: Tag::Nothing, start: 0, end: 0, a: 0, b: 0, c: 0, d: 0, flags: 0, op: Op::Assign });
+        let mut ast = Ast { nodes: Vec::new(), lists: Vec::new(), is_over: false };
+        ast.add(leaf(Tag::Nothing, 0, 0));
         // List 0 is the empty list that NOTHING names, as node 0 is the Nothing node: no list made is NOTHING.
-        let mut lists: Vec<usize> = Vec::new();
-        lists.push(0);
-        Ast { nodes, lists }
+        ast.add_list(&[]);
+        ast
+    }
+
+    fn narrow(&mut self, number: usize) -> u32 {
+        match u32::try_from(number) {
+            Ok(number) => number,
+            Err(_) => {
+                self.is_over = true;
+                0
+            }
+        }
     }
 
     /// Adds a node and returns its index.
     pub(crate) fn add(&mut self, node: Node) -> usize {
-        self.nodes.push(node);
-        self.nodes.len() - 1
+        let index = self.nodes.len();
+        let (a, b) = if node.tag == Tag::Number { (node.a % HALF, node.a / HALF) } else { (node.a, node.b) };
+        let held = Held {
+            start: self.narrow(node.start),
+            end: self.narrow(node.end),
+            a: self.narrow(a),
+            b: self.narrow(b),
+            c: self.narrow(node.c),
+            d: self.narrow(node.d),
+            flags: node.flags,
+            tag: node.tag,
+            op: node.op,
+        };
+        self.narrow(index);
+        self.nodes.push(held);
+        index
     }
 
     /// Adds a list of `items` and returns it: the index of its length in `lists`.
     pub(crate) fn add_list(&mut self, items: &[usize]) -> usize {
         let list = self.lists.len();
-        self.lists.push(items.len());
-        self.lists.extend_from_slice(items);
+        let count = self.narrow(items.len());
+        self.lists.push(count);
+        for &item in items {
+            let item = self.narrow(item);
+            self.lists.push(item);
+        }
         list
     }
 
     /// The node at `index`, if there is one.
     pub(crate) fn get(&self, index: usize) -> Option<Node> {
-        match self.nodes.get(index) {
-            Some(&node) => Some(node),
-            None => None,
-        }
+        let held = *self.nodes.get(index)?;
+        let (a, b) = if held.tag == Tag::Number {
+            ((held.b as usize).saturating_mul(HALF).saturating_add(held.a as usize), 0)
+        } else {
+            (held.a as usize, held.b as usize)
+        };
+        Some(Node {
+            tag: held.tag,
+            start: held.start as usize,
+            end: held.end as usize,
+            a,
+            b,
+            c: held.c as usize,
+            d: held.d as usize,
+            flags: held.flags,
+            op: held.op,
+        })
     }
 
     /// The length of `list`, if it is a list.
     pub(crate) fn count(&self, list: usize) -> Option<usize> {
         match self.lists.get(list) {
-            Some(&count) => Some(count),
+            Some(&count) => Some(count as usize),
             None => None,
         }
     }
@@ -321,7 +382,7 @@ impl Ast {
             return None;
         }
         match self.lists.get(list + 1 + i) {
-            Some(&item) => Some(item),
+            Some(&item) => Some(item as usize),
             None => None,
         }
     }

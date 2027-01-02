@@ -508,11 +508,14 @@ pub(crate) fn identifier_node(p: &mut Parser, token: &Token) -> usize {
     ))
 }
 
-/// The tree that `p` has read, whose root is `root`.
-pub(crate) fn finish(p: Parser, root: usize) -> Tree {
+/// The tree that `p` has read, whose root is `root`. One that its source has too much for is none.
+pub(crate) fn finish(p: Parser, root: usize) -> Result<Tree, SyntaxError> {
     let Parser { lexer, ast, tokens, .. } = p;
+    if ast.is_over {
+        return fail(0, SyntaxErrorKind::TooLong);
+    }
     let Lexer { units, names, comments, .. } = lexer;
-    Tree { ast, root, units, names, tokens, comments }
+    Ok(Tree { ast, root, units, names, tokens, comments })
 }
 
 /// Parses `source` as a Script (`goals.module` false) or a Module.
@@ -560,7 +563,7 @@ pub(crate) fn parse(source: &[u8], goals: Goals, outer_private: &[Vec<u8>]) -> R
             return fail(at, SyntaxErrorKind::UndeclaredExport);
         }
     }
-    Ok(finish(p, root))
+    finish(p, root)
 }
 
 /// Parses the parameters and the body of a dynamic function (CreateDynamicFunction, §20.2.1.1.1): each must parse

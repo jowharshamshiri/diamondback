@@ -3,9 +3,9 @@
 
 module(name = "can.diamondback")
 
-bazel_dep(name = "rattle", version = "0.27.376")
+bazel_dep(name = "rattle", version = "0.33.440")
 local_path_override(
     module_name = "rattle",
     path = ".rack/toolchain/rattle",
 )
-# rack-generated sha256:2b9e7fd5c25f1349a44e88d8d717646dc7cb1cd726ddeb2fca66285012d92047
+# rack-generated sha256:bf7b66b6fd84ae2adbe709311789ea6cde6b9fc30258f90f341767dde3393064

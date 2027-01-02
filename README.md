@@ -137,7 +137,7 @@ Reading stops at the first error. That a source is not UTF-8 is found before any
 | `SyntaxErrorKind` | |
 |---|---|
 | `InvalidUtf8` | The source is not UTF-8. This is checked first, for the whole source. |
-| `TooLong` | The source is longer than `MAX_SOURCE`. |
+| `TooLong` | The source is longer than `MAX_SOURCE`, or its tree has more parts than 32 bits number. |
 | `TooDeep` | Nesting deeper than the limit. |
 | `UnexpectedCharacter` | A character that begins no token. |
 | `UnexpectedToken` | A token that the grammar does not allow there, or the end of the source. |
@@ -182,19 +182,20 @@ Reading stops at the first error. That a source is not UTF-8 is found before any
 
 - **Nesting.** The parser calls itself as the source nests, and stops at `MAX_DEPTH` steps of the grammar with `TooDeep`. That is 373
   levels of parentheses, 597 of functions, or 1,494 of `a ? b : …`. `max_depth` lowers the limit.
-- **Stack.** At that limit the parser takes at most 1.0 MiB of stack in the programs that rack builds, and 1.1 MiB in one built with `o3 = True`,
+- **Stack.** At that limit the parser takes at most 1.0 MiB of stack in the programs that rack builds, and 1.3 MiB in one built with `o3 = True`,
   measured for 33 ways of nesting; deeper sources take no more. So a thread with 2 MiB is enough, and one of the can's tests runs on such a thread.
-  A build with the compiler's `baseline` generator, which only Bazel files of your own can ask for, needs up to 8.7 MiB: there, lower
+  A build with the compiler's `baseline` generator, which only Bazel files of your own can ask for, needs up to 8.8 MiB: there, lower
   `max_depth` or give the thread 16 MiB.
 - **Length.** A source has at most `MAX_SOURCE` bytes, 1 GiB.
 - **Time** is at most n log n in the source's length for sources of one depth, however many names they have, and grows at most in proportion to
   the depth, which `MAX_DEPTH` limits. TypeScript's compiler, 9.1 MB of JavaScript, takes
   0.17 s on one core of a desktop processor.
-- **Memory** grows with the number of nodes. Reading TypeScript's compiler, 878,885 nodes, takes 113 MiB at its peak, 13 times the source.
+- **Memory** grows with the number of nodes. Reading TypeScript's compiler, 878,951 nodes, takes 43 MiB at its peak, 5 times the source,
+  which is among them.
 
 ## What is proved
 
-`rack build` checks these claims, with Rattle toolchain 0.27.376.
+`rack build` checks these claims, with Rattle toolchain 0.33.440.
 
 | | Claim |
 |---|---|

@@ -11,7 +11,7 @@ use std::fmt::{self, Display, Formatter};
 pub enum SyntaxErrorKind {
     /// The source is not UTF-8. This is checked first, for the whole source.
     InvalidUtf8,
-    /// The source is longer than `MAX_SOURCE`.
+    /// The source is longer than `MAX_SOURCE`, or its tree has more parts than 32 bits number.
     TooLong,
     /// Nesting deeper than the limit.
     TooDeep,
